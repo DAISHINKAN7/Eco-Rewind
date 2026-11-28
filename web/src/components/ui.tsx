@@ -1,4 +1,5 @@
-import { ReactNode, useEffect, useState } from "react";
+import { ReactNode, useEffect, useId, useRef, useState } from "react";
+import { GLOSSARY } from "../lib/glossary";
 import { NavLink, Link } from "react-router-dom";
 
 /** Mark: a hurricane's two spiral arms (logarithmic spiral, counter-clockwise like a northern storm), the outer arm
@@ -35,16 +36,20 @@ export const Icon = ({ name, size = 18 }: { name: string; size?: number }) => {
     book: <>{P("M4 4h11a3 3 0 0 1 3 3v13H7a3 3 0 0 1-3-3z")}{P("M4 17a3 3 0 0 1 3-3h11")}</>,
     flow: <>{P("M4 6h6v4H4zM14 14h6v4h-6zM10 8h4a2 2 0 0 1 2 2v4")}</>,
     info: <>{P("M12 8v.01M11 12h1v5h1")}<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="1.7" /></>,
+    cal: <>{P("M4 6h16v14H4zM4 10h16M8 3v5M16 3v5")}</>,
+    link: <>{P("M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1")}{P("M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1")}</>,
+    download: <>{P("M12 4v11M7 10l5 5 5-5M5 20h14")}</>,
     cpu: <>{P("M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4")}</>,
   };
   return <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden>{paths[name]}</svg>;
 };
 
 export function useTheme() {
-  const [t, setT] = useState<string>(() => { try { return localStorage.getItem("theme") || "light"; } catch { return "dark"; } });
+  // v4: environments are art-directed per section (graphite/navy cinematic, limestone editorial); no global theme switch
+  const [t, setT] = useState<string>("dark");
   useEffect(() => {
     document.documentElement.dataset.theme = t;
-    try { localStorage.setItem("theme", t); } catch { /* private mode */ }
+    try { localStorage.setItem("theme-delta", t); } catch { /* private mode */ }
   }, [t]);
   return [t, () => setT(t === "dark" ? "light" : "dark")] as const;
 }
@@ -57,12 +62,12 @@ export function Nav() {
   const [theme, toggle] = useTheme();
   return (
     <>
-      <nav className="nav">
+      <a className="skip" href="#main">Skip to content</a>
+      <nav className="nav" aria-label="Main">
         <div className="wrap">
           <Link to="/" className="logo"><Leaf />EcoRewind</Link>
           <div className="nav-links">{LINKS.map(([to, label]) => <NavLink key={to} to={to}>{label}</NavLink>)}</div>
           <div className="nav-tools">
-            <button className="icon-btn" onClick={toggle} aria-label="Toggle theme"><Icon name={theme === "dark" ? "sun" : "moon"} /></button>
             <a className="icon-btn" href="https://github.com/DAISHINKAN7/EcoRewind2" aria-label="GitHub" target="_blank" rel="noreferrer"><Icon name="github" /></a>
           </div>
         </div>
@@ -79,7 +84,7 @@ export const Footer = ({ generated }: { generated?: string }) => (
       <div className="foot-grid">
         <div><h5>About</h5><p className="muted" style={{ margin: 0, maxWidth: 440 }}>Counterfactual satellite forecasting for coastal wetlands after hurricanes: a benchmark
           and a cautionary study, pre-registered and tested against itself. Data build {generated || "—"}.</p></div>
-        <div><h5>Explore</h5>{LINKS.map(([to, label]) => <Link key={to} to={to}>{label}</Link>)}</div>
+        <div><h5>Explore</h5>{LINKS.map(([to, label]) => <Link key={to} to={to}>{label}</Link>)}<Link to="/glossary">Glossary</Link></div>
         <div><h5>Data</h5><span className="dim" style={{ fontSize: 12.5, lineHeight: 1.7 }}>Contains modified Copernicus Sentinel-1/2 data · NASA HLS · ESA WorldCover ·
           Copernicus DEM · NOAA HURDAT2 · processed with Google Earth Engine</span>
           <a href="https://github.com/DAISHINKAN7/EcoRewind2" target="_blank" rel="noreferrer" style={{ marginTop: 10 }}>Source on GitHub →</a></div>
@@ -94,8 +99,8 @@ export const Verdict = ({ pass, label }: { pass: boolean | null | undefined; lab
 
 export const Seg = <T extends string>({ value, options, onChange, violet }: {
   value: T; options: [T, string][]; onChange: (v: T) => void; violet?: boolean }) => (
-  <div className={`seg${violet ? " violet" : ""}`} role="tablist">
-    {options.map(([v, l]) => <button key={v} className={v === value ? "on" : ""} onClick={() => onChange(v)} role="tab" aria-selected={v === value}>{l}</button>)}
+  <div className={`seg${violet ? " violet" : ""}`} role="group">
+    {options.map(([v, l]) => <button key={v} type="button" className={v === value ? "on" : ""} onClick={() => onChange(v)} aria-pressed={v === value}>{l}</button>)}
   </div>
 );
 
@@ -108,3 +113,53 @@ export const Empty = ({ title, children }: { title: string; children: ReactNode 
     <h3>{title}</h3><div className="muted" style={{ maxWidth: 560, margin: "8px auto 0" }}>{children}</div>
   </div>
 );
+
+/** A specialist term with its project-specific definition. Hover or focus shows it; click pins it; Escape closes. */
+export function Term({ k, children }: { k: keyof typeof GLOSSARY | string; children?: ReactNode }) {
+  const e = GLOSSARY[k];
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!pinned) return;
+    const off = (ev: Event) => { if (ref.current && !ref.current.contains(ev.target as Node)) { setPinned(false); setOpen(false); } };
+    document.addEventListener("pointerdown", off);
+    return () => document.removeEventListener("pointerdown", off);
+  }, [pinned]);
+  if (!e) return <>{children}</>;
+  const show = open || pinned;
+  return <span className="term" ref={ref} onPointerEnter={() => setOpen(true)} onPointerLeave={() => setOpen(false)}>
+    <button type="button" className="term-btn" aria-describedby={show ? id : undefined} aria-expanded={show}
+      onFocus={() => setOpen(true)} onBlur={() => !pinned && setOpen(false)} onClick={() => setPinned((p) => !p)}
+      onKeyDown={(ev) => { if (ev.key === "Escape") { setOpen(false); setPinned(false); } }}>{children ?? e.term}</button>
+    {show && <span role="tooltip" id={id} className="term-tip"><b>{e.term}</b>{e.short}{e.long && <span className="term-long">{e.long}</span>}
+      {e.src && <span className="term-src mono">{e.src}</span>}</span>}
+  </span>;
+}
+
+/** What kind of number or image the visitor is looking at. Every interactive surface carries one. */
+export type ProvKind = "published" | "precomputed" | "browser" | "inference" | "illustrative" | "synthetic";
+const PROV: Record<ProvKind, [string, string]> = {
+  published: ["Published result", "Aggregate research result from the pre-registered evaluation (results.json, built from the run outputs)."],
+  precomputed: ["Precomputed", "Generated offline by the pipeline and served as a static file; nothing is recomputed when you look at it."],
+  browser: ["Computed in your browser", "Derived on this page from published files or your own input, with code that runs locally."],
+  inference: ["Model inference in your browser", "A trained network (ONNX weights, fixed) runs on this device on the input shown. Weights and sample inputs are precomputed."],
+  illustrative: ["Illustrative single run", "One model, one fold, one seed. Demonstrates the method; does not establish an aggregate research finding."],
+  synthetic: ["Synthetic example", "Made-up data bundled to demonstrate the input format. Not satellite observations."],
+};
+export const Kind = ({ k, children }: { k: ProvKind; children?: ReactNode }) =>
+  <span className={`prov prov-${k}`} title={PROV[k][1]}><i aria-hidden />{children ?? PROV[k][0]}</span>;
+export const provText = (k: ProvKind) => PROV[k];
+
+/** Copies the current URL (which encodes the experiment configuration). */
+export function ShareLink({ label = "Copy link to this view" }: { label?: string }) {
+  const [state, set] = useState<"idle" | "ok" | "err">("idle");
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(location.href); set("ok"); }
+    catch { set("err"); }
+    setTimeout(() => set("idle"), 2200);
+  };
+  return <button type="button" className="btn sm" onClick={copy} aria-live="polite">
+    <Icon name="link" size={14} />{state === "ok" ? "Link copied" : state === "err" ? "Copy failed: use the address bar" : label}</button>;
+}

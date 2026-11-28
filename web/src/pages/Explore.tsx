@@ -1,393 +1,309 @@
-import { useEffect, useMemo, useState } from "react";
+// The Atlas: a full-viewport Earth-observation instrument. The map is the page; everything else floats around it.
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import Stage, { Layer, UV, View, VIEW0, ZoomButtons } from "../components/Stage";
-import { Icon, Seg, Verdict } from "../components/ui";
+import QuarterRibbon from "../components/QuarterRibbon";
+import { Icon, Kind, ShareLink, Term, Verdict } from "../components/ui";
 import { TimeChart, ValueBars } from "../components/charts";
-import { fmt, quarterLabel, SITES, TRACKS, useMaps, useResults } from "../lib/data";
+import { BASE, fmt, MapSite, quarterLabel, SITES, TRACKS, useMaps, useResults } from "../lib/data";
 import { attrOf, cutoffLabel, isPlacebo, leadKey, verdictOf } from "../lib/derive";
-import { cfPath, imageKeys, layerURL, modelsFor, nearestKey, nearestSample, pixelSeries, placeboCuts, sampleDeficits, skillAny,
-  usePixels, useDebounced } from "../lib/explore";
+import { cfPath, imageKeys, layerURL, modelsFor, nearestKey, nearestSample, pixelSeries, placeboCuts, sampleDeficits, skillAny, usePixels } from "../lib/explore";
 import { FAM_LABEL, FAM_ORDER, famOf, meta, sortModels } from "../lib/models";
-import { ensemble, EnsStat, gradientCSS, Kind as RKind, loadPixels, valueAt } from "../lib/raster";
+import { ensemble, Ens, EnsStat, gradientCSS, Kind as RKind, loadPixels, valueAt } from "../lib/raster";
+import { fmtLL, scaleBar, uvToLonLat } from "../lib/geo";
+import { downloadCard } from "../lib/resultCard";
 
-type Mode = "gallery" | "compare" | "ensemble" | "timelapse";
-type K = "cf" | "deficit" | "width";
-const KIND_FILE: Record<K, "cf_ndvi" | "deficit" | "width"> = { cf: "cf_ndvi", deficit: "deficit", width: "width" };
-const KIND_R: Record<K, RKind> = { cf: "ndvi", deficit: "deficit", width: "width" };
-const KIND_LABEL: Record<K, string> = { cf: "Counterfactual NDVI", deficit: "Damage (deficit)", width: "Uncertainty (90 % width)" };
-const UNDER = { dark: "url(#tc) saturate(.7) brightness(.62)", rgb: "url(#tc)" };
 
-/** Pixel buffers for a set of layer URLs (loaded lazily, cached in raster.ts). */
-function useBuffers(urls: string[]) {
-  const [bufs, set] = useState<Record<string, Awaited<ReturnType<typeof loadPixels>>>>({});
-  const key = urls.join("|");
-  useEffect(() => {
-    let live = true;
-    urls.forEach((u) => { if (!(u in bufs)) loadPixels(u).then((p) => live && set((b) => ({ ...b, [u]: p }))); });
-    return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
-  return bufs;
-}
+type LayerId = "rgb" | "ndvi" | "obs" | "cf" | "deficit" | "width" | "sd";
+type Mode = "map" | "lens" | "grid" | "ensemble";
+const LAYERS: { id: LayerId; name: string; kind: "obs" | "mdl" | "drv"; unit: string; what: string; when: "any" | "lead"; r?: RKind }[] = [
+  { id: "rgb", name: "True colour", kind: "obs", unit: "reflectance, display-stretched", what: "Quarterly cloud-masked median composite (Sentinel-2 TOA at 10 m; HLS at 30 m).", when: "any" },
+  { id: "ndvi", name: "NDVI", kind: "obs", unit: "unitless, −1 … 1", what: "Vegetation greenness from the same composite. Brown: bare or water; green: dense vegetation.", when: "any", r: "ndvi" },
+  { id: "obs", name: "Observed NDVI · evaluated pixels", kind: "obs", unit: "unitless", what: "The observations the models are scored against: wetland pixels outside fold buffers, at forecast quarters only.", when: "lead", r: "ndvi" },
+  { id: "cf", name: "Counterfactual NDVI", kind: "mdl", unit: "unitless", what: "A model's estimate of the storm-free marsh. Never observed. Each pixel is predicted by a copy trained without its block.", when: "lead", r: "ndvi" },
+  { id: "deficit", name: "Deficit", kind: "drv", unit: "NDVI, counterfactual − observed", what: "Positive (orange): less green than the model expected. Not by itself evidence of storm damage.", when: "lead", r: "deficit" },
+  { id: "width", name: "Uncertainty · 90 % interval width", kind: "mdl", unit: "NDVI", what: "Width of the split-conformal interval, calibrated on storm-free years. Forecast error in calm conditions, not damage certainty.", when: "lead", r: "width" },
+  { id: "sd", name: "Model disagreement σ", kind: "drv", unit: "NDVI", what: "Standard deviation of the deficit across all mapped models at this quarter.", when: "lead", r: "width" },
+];
+const L = (id: string) => LAYERS.find((l) => l.id === id) ?? LAYERS[0];
+const TAGC = { obs: "obs-t", mdl: "mdl-t", drv: "drv-t" } as const;
+const TAGL = { obs: "Observed", mdl: "Model output", drv: "Derived" } as const;
+const DIM = "url(#tc) saturate(.45) brightness(.5)";
 
 export default function Explore() {
   const [q, setQ] = useSearchParams();
-  const set = (kv: Record<string, string | null>) => {
-    const n = new URLSearchParams(q);
-    for (const [k, v] of Object.entries(kv)) v == null ? n.delete(k) : n.set(k, v);
-    setQ(n, { replace: true });
-  };
+  const set = (kv: Record<string, string | null>) => { const n = new URLSearchParams(q); for (const [k, v] of Object.entries(kv)) v == null ? n.delete(k) : n.set(k, v); setQ(n, { replace: true }); };
+  const { data: r } = useResults();
+  const { data: maps, loading: mapsLoading } = useMaps();
   const site = q.get("site") === "everglades" ? "everglades" : "mississippi";
   const track = q.get("track") === "A" || q.get("track") === "B" ? q.get("track")! : site === "mississippi" ? "A" : "B";
   const event = site === "mississippi" ? "ida" : "irma";
-  const mode = (["gallery", "compare", "ensemble", "timelapse"].includes(q.get("mode") ?? "") ? q.get("mode") : "gallery") as Mode;
-  const kind = (["cf", "deficit", "width"].includes(q.get("kind") ?? "") ? q.get("kind") : "deficit") as K;
-  const { data: r } = useResults();
-  const { data: maps } = useMaps();
-  const st = `${site}_${track}`;
-  const m = maps?.[st];
+  const st = `${site}_${track}`, m = maps?.[st];
   const cuts = m ? [event, ...placeboCuts(m)].filter((c) => m.cutoffs[c]) : [event];
   const cut = cuts.includes(q.get("cut") ?? "") ? q.get("cut")! : event;
   const placebo = isPlacebo(cut);
+  const mode = (["map", "lens", "grid", "ensemble"].includes(q.get("mode") ?? "") ? q.get("mode") : "map") as Mode;
+  const layer = (LAYERS.some((l) => l.id === q.get("layer")) ? q.get("layer") : "deficit") as LayerId;
   const models = useMemo(() => (m ? sortModels(modelsFor(m, cut)) : []), [m, cut]);
-  const focus = models.includes(q.get("model") ?? "") ? q.get("model")! : models.includes("simvp") ? "simvp" : models[0] ?? "";
-  const hidden = new Set((q.get("hide") ?? "").split(",").filter(Boolean));
-  const shown = models.filter((id) => !hidden.has(id));
-  const leads = m?.cutoffs[cut]?.leads ?? [0];
-  const [li, setLi] = useState(0);
-  const lead = leads[Math.min(li, leads.length - 1)] ?? 0;
+  const model = models.includes(q.get("model") ?? "") ? q.get("model")! : models.includes("simvp") ? "simvp" : models[0] ?? "";
+  const leads = m?.cutoffs[cut]?.leads ?? [];
+  const fcKeys = leads.map((l) => leadKey(cut, l));
+  const obsKeys = m ? imageKeys(m) : [];
+  const ribbon = useMemo(() => [...new Set([...obsKeys, ...fcKeys])].sort((a, b) => a.localeCompare(b)), [obsKeys.join(), fcKeys.join()]);
+  const quarter = ribbon.includes(q.get("q") ?? "") ? q.get("q")! : fcKeys[0] ?? obsKeys[obsKeys.length - 1] ?? "";
+  const lead = leads[fcKeys.indexOf(quarter)];
+  const hasLead = lead != null;
   const [view, setView] = useState<View>(VIEW0);
   const [cursor, setCursor] = useState<UV | null>(null);
-  const [pin, setPin] = useState<UV | null>(null);
+  const pin: UV | null = (() => { const p = (q.get("pin") ?? "").split(",").map(Number); return p.length === 2 && p.every((v) => isFinite(v) && v >= 0 && v <= 1) ? [p[0], p[1]] : null; })();
+  const setPin = (uv: UV | null) => set({ pin: uv ? `${uv[0].toFixed(4)},${uv[1].toFixed(4)}` : null });
   const [split, setSplit] = useState(0.5);
-  const [playing, setPlaying] = useState(false);
-  const [rgb, setRgb] = useState(q.get("rgb") !== "0");
-  const { data: px, loading: pxLoading } = usePixels(m ? st : null);
-
-  useEffect(() => { setLi(0); setPin(null); setView(VIEW0); }, [st, cut]);
+  const [imagery, setImagery] = useState(true);
+  const [panel, setPanel] = useState<"none" | "layers" | "inspect">("none");          // mobile sheets
+  const [play, setPlay] = useState(false);
+  useEffect(() => { setView(VIEW0); }, [st]);
   useEffect(() => {
-    if (!playing || mode === "timelapse") return;
-    const t = setInterval(() => setLi((i) => (i + 1) % leads.length), 1500);
+    if (!play) return;
+    const t = setInterval(() => { const i = ribbon.indexOf(quarter); set({ q: ribbon[(i + 1) % ribbon.length] }); }, 900);
     return () => clearInterval(t);
-  }, [playing, leads.length, mode]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [play, quarter, ribbon.join()]);
 
-  const aspect = m ? m.shape[1] / m.shape[0] : 1;
-  const qkey = leadKey(cut, lead);
-  const underKey = m ? nearestKey(m, qkey) : null;
-  const underlay: Layer = rgb && m && underKey ? { src: layerURL(st, `obs_rgb_${underKey}.png`), filter: UNDER.dark, key: "under" } : null;
-  const lay = (id: string, k: K = kind, op = 1): Layer => {
-    if (!m) return null;
-    const p = id === "obs" ? `observed/${cut}/ndvi_L${lead}.png` : id === "sd" ? `disagreement/${cut}/sd_L${lead}.png` : cfPath(id, cut, KIND_FILE[k], lead);
-    return m.layers[p] ? { src: layerURL(st, p), opacity: op, key: "ov" } : null;
+  /** file for a layer at the selected quarter (null = not available, with a reason) */
+  const fileOf = (id: LayerId, mid = model): { file: string | null; why?: string } => {
+    if (!m) return { file: null };
+    const ok = (f: string) => (m.layers[f] ? { file: f } : { file: null, why: "this layer was not exported for this setting" });
+    if (id === "rgb" || id === "ndvi") return obsKeys.includes(quarter) ? ok(`obs_${id === "rgb" ? "rgb" : "ndvi"}_${quarter}.png`)
+      : { file: null, why: "no regular composite for this quarter: the storm quarter is split into pre- and post-landfall partials" };
+    if (!hasLead) return { file: null, why: `models forecast only the quarters after the ${placebo ? "fake landfall" : "landfall"}, ${quarterLabel(fcKeys[0] ?? "")} to ${quarterLabel(fcKeys[fcKeys.length - 1] ?? "")}` };
+    if (id === "obs") return ok(`observed/${cut}/ndvi_L${lead}.png`);
+    if (id === "sd") return ok(`disagreement/${cut}/sd_L${lead}.png`);
+    return ok(cfPath(mid, cut, id === "cf" ? "cf_ndvi" : id === "deficit" ? "deficit" : "width", lead));
   };
-  const kindOfTile = (id: string): RKind => (id === "obs" ? "ndvi" : id === "sd" ? "width" : KIND_R[kind]);
-  const urlOf = (id: string) => { const l = lay(id); return l ? l.src : null; };
+  const underKey = m ? (obsKeys.includes(quarter) ? quarter : nearestKey(m, quarter)) : null;
+  const under: Layer = imagery && m && underKey ? { src: layerURL(st, `obs_rgb_${underKey}.png`), filter: DIM, key: "under" } : null;
+  const lay = (id: LayerId, mid = model): Layer => { const f = fileOf(id, mid).file; return f ? { src: layerURL(st, f), key: id + mid, filter: id === "rgb" ? "url(#tc)" : undefined } : null; };
+  const stack = (id: LayerId, mid = model) => (id === "rgb" ? [lay("rgb", mid)] : [under, lay(id, mid)]);
+  const lensA = (q.get("a") ?? "obs") as LayerId, lensB = (q.get("b") ?? "cf") as LayerId;
 
-  // ---- stats per model
+  // pixel read-out at the pin / cursor for every model layer of the current kind
+  const probe = pin ?? cursor;
+  const [bufs, setBufs] = useState<Record<string, Awaited<ReturnType<typeof loadPixels>>>>({});
+  const probeFiles = useMemo(() => (probe && hasLead ? [...models.map((id) => fileOf(layer === "rgb" || layer === "ndvi" || layer === "obs" ? "deficit" : layer, id).file), fileOf("obs").file] : [])
+    .filter((f): f is string => !!f), [!!probe, quarter, layer, models.join(), st]);
+  useEffect(() => { let live = true; probeFiles.forEach((f) => { const u = layerURL(st, f); if (!(u in bufs)) loadPixels(u).then((p) => live && setBufs((b) => ({ ...b, [u]: p }))); }); return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [probeFiles.join()]);
+  const valAt = (f: string | null, k: RKind, uv: UV | null) => (f && uv ? valueAt(bufs[layerURL(st, f)] ?? null, k, uv[0], uv[1]) : null);
+
+  const { data: px, loading: pxLoading } = usePixels(m ? st : null);
   const sdef = useMemo(() => sampleDeficits(px, cut), [px, cut]);
-  const leadPos = (id: string) => sdef[id]?.leads.indexOf(lead) ?? -1;
-  const sampleDef = (id: string) => { const s = sdef[id]; const j = leadPos(id); return s && j >= 0 ? s.mean[j] : null; };
-  const stat = lead === 0 ? "lead 0" : "leads 1-3";
   const vstat = lead === 0 ? "lead0" : "primary";
   const verdict = (id: string) => verdictOf(r, site, track, id, vstat as "lead0" | "primary");
-  const passes = (id: string) => verdict(id)?.pass;
+  const sb = m ? scaleBar(m) : null;
+  const ll = m && cursor ? uvToLonLat(m, cursor[0], cursor[1]) : null;
+  const pinLL = m && pin ? uvToLonLat(m, pin[0], pin[1]) : null;
+  const meta0 = L(layer), mf = fileOf(layer);
 
-  // ---- read-out under the cursor / at the pin, for every visible tile
-  const [sortBy, setSortBy] = useState<"fam" | "def" | "skill">("fam");
-  const shownSorted = sortBy === "fam" ? shown : [...shown].sort((a, b) => sortBy === "def" ? (sampleDef(b) ?? -9) - (sampleDef(a) ?? -9)
-    : (skillAny(r, b, site, track)?.v ?? -9) - (skillAny(r, a, site, track)?.v ?? -9));
-  const tileIds = mode === "gallery" ? [kind === "cf" ? "obs" : "sd", ...shownSorted] : [];
-  const probeIds = [...new Set([...tileIds, ...models])];
-  const probeUrls = probeIds.map(urlOf).filter((u): u is string => !!u);
-  const bufs = useBuffers(cursor || pin ? probeUrls : []);
-  const valAt = (id: string, uv: UV | null) => { const u = urlOf(id); return uv && u ? valueAt(bufs[u] ?? null, kindOfTile(id), uv[0], uv[1]) : null; };
+  const exportCard = async () => {
+    if (!r || !m) return;
+    const stat = lead === 0 ? "lead 0" : "leads 1-3";
+    const a = attrOf(r, site, track, event, model, stat), v = verdict(model), sk = skillAny(r, model, site, track);
+    const f = fileOf(layer).file;
+    const img: HTMLImageElement | null = f ? await new Promise((res) => { const im = new Image(); im.crossOrigin = "anonymous"; im.onload = () => res(im); im.onerror = () => res(null); im.src = layerURL(st, f); }) : null;
+    downloadCard({
+      title: `${meta(model).name} · ${placebo ? cutoffLabel(cut) : `Hurricane ${SITES[site].storm}`}`,
+      subtitle: `${SITES[site].name}, ${TRACKS[track]}. ${quarterLabel(quarter)}${hasLead ? `, lead ${lead}` : ""}. Layer: ${meta0.name} (${TAGL[meta0.kind]}).`,
+      kind: a ? "Published result" : "Precomputed map",
+      config: [["Site · event", `${SITES[site].name} · ${placebo ? cutoffLabel(cut) : `${SITES[site].storm}, ${SITES[site].landfall}`}`], ["Resolution", TRACKS[track]],
+        ["Model", `${meta(model).name} (${FAM_LABEL[famOf(model) as keyof typeof FAM_LABEL]})`], ["Quarter", `${quarterLabel(quarter)}${hasLead ? ` · lead ${lead}` : ""}`], ["Layer", `${meta0.name} · ${meta0.unit}`]],
+      result: [
+        ...(a ? [[stat === "lead 0" ? "Attributed deficit, lead 0" : "Attributed deficit, quarters 1–3", `${fmt(a.deficit, 3, true)} NDVI (counterfactual − observed)`] as [string, string]] : []),
+        ...(v ? [[`Placebo-in-time (${vstat === "lead0" ? "landfall, secondary" : "quarters 1–3, primary"})`, `${v.pass ? "PASS" : "FAIL"} · event ${fmt(v.event_median, 3, true)} vs placebo p95 ${fmt(v.placebo_p95, 3, true)}`] as [string, string]] : [["Placebo-in-time", "not tested for this model / setting"] as [string, string]]),
+        ...(sk ? [["Skill", `NDVI R² ${sk.v.toFixed(3)} (${sk.src === "phase5" ? "Phase 5 test" : "held-out blocks, storm-free windows"})`] as [string, string]] : []),
+        ...(pinLL ? [["Pinned location", fmtLL(pinLL)] as [string, string]] : [])],
+      caveats: ["Deficit = counterfactual − observed NDVI; positive means less green than expected, not proof of storm damage.",
+        ...(placebo ? ["Placebo year: no hurricane occurred, so any deficit is model error."] : []),
+        ...(site === "everglades" ? ["Irma fails the pre-registered space placebo and the storm-track check: its deficits are not attributable to the storm."] : []),
+        ...(famOf(model) === "experimental" ? ["Post-hoc model (amendment A5): never part of the headline verdict."] : []),
+        "Counterfactual maps are model estimates, never observations."],
+      image: img, imageCaption: img ? `${meta0.name}, ${quarterLabel(quarter)}.` : undefined, link: location.href,
+    }, `ecorewind_${st}_${cut}_${model}_${quarter}.png`);
+  };
 
-  const tl = mode === "timelapse";
-  const lib = <Library {...{ models, focus, hidden, r, site, track, lead, sampleDef, passes, mode, placebo }}
-    onFocus={(id) => set({ model: id })}
-    onToggle={(id) => { const h = new Set(hidden); h.has(id) ? h.delete(id) : h.add(id); set({ hide: [...h].join(",") || null }); }}
-    onPreset={(p) => {
-      const keep = p === "all" ? models : p === "pass" ? models.filter((id) => passes(id) === true) : p === "none" ? [] : models.filter((id) => famOf(id) === p);
-      set({ hide: models.filter((id) => !keep.includes(id)).join(",") || null });
-    }} />;
+  if (!maps && mapsLoading) return <div className="atlas atlas-empty" aria-busy="true"><p className="t-label">Loading the atlas…</p></div>;
+  if (!maps) return <div className="atlas atlas-empty" role="alert"><h1 className="t-head">The map index could not be loaded.</h1>
+    <p className="t-body">The atlas tried to load <span className="mono">{BASE}maps.json</span> and got nothing back.</p>
+    <p className="t-body dim">Locally: put the site data in <span className="mono">web/public/data/</span> (<span className="mono">bash scripts/fetch-data.sh</span>), or set
+      <span className="mono"> VITE_DATA_BASE</span> in <span className="mono">web/.env.local</span> and restart the dev server. On Vercel: set <span className="mono">VITE_DATA_BASE</span> and redeploy.</p>
+    <button className="ctl" onClick={() => location.reload()}>Try again</button></div>;
+  if (!m) return <div className="atlas atlas-empty"><h1 className="t-head">This map setting is not in the deployment.</h1><p className="t-body">Map layers for {st} were not published. <Link to="/explore">Reset the atlas</Link>.</p></div>;
 
+  const legendKind: RKind | null = mode === "ensemble" ? "deficit" : meta0.r ?? null;
   return (
-    <div className="studio">
-      <header className="studio-top">
-        <Seg value={site} options={[["mississippi", "Louisiana · Ida"], ["everglades", "Everglades · Irma"]]}
-          onChange={(s) => set({ site: s, track: null, cut: null, model: null, hide: null })} />
-        <select value={track} onChange={(e) => set({ track: e.target.value, cut: null })} aria-label="resolution">
-          {["A", "B"].map((t) => <option key={t} value={t}>{t === "A" ? "10 m · Sentinel-2" : "30 m · HLS"}</option>)}</select>
-        <select value={cut} onChange={(e) => set({ cut: e.target.value })} aria-label="scenario" className={placebo ? "violet" : ""}>
-          {cuts.map((c) => <option key={c} value={c}>{cutoffLabel(c)}</option>)}</select>
-        <div className="studio-modes">
-          <Seg value={mode} onChange={(v) => set({ mode: v })} options={[["gallery", "All models"], ["compare", "Compare"], ["ensemble", "Ensemble"], ["timelapse", "Time-lapse"]]} />
+    <div className="atlas">
+      <h1 className="sr">Atlas: {SITES[site].name}, {placebo ? cutoffLabel(cut) : `Hurricane ${SITES[site].storm}`}, {quarterLabel(quarter)}</h1>
+
+      {/* ------------------------------------------------------------------ viewport */}
+      <div className={`at-view m-${mode}`}>
+        {mode === "map" && <span key={`sw${layer}${quarter}${model}${st}`} className="at-sweep" aria-hidden />}
+        {mode === "map" && <Stage key={`st${layer}${quarter}${model}${st}`} layers={stack(layer)} aspect={m.shape[1] / m.shape[0]} view={view} onView={setView} cursor={cursor} onCursor={setCursor} pin={pin} onPick={setPin} className={`at-stage ${meta0.kind}`}>
+          {!mf.file && <div className="at-na"><b>No {meta0.name} layer for {quarterLabel(quarter)}</b><span>{mf.why}</span></div>}</Stage>}
+        {mode === "lens" && <Stage layers={stack(lensA)} right={stack(lensB)} split={split} onSplit={setSplit} aspect={m.shape[1] / m.shape[0]} view={view} onView={setView}
+          cursor={cursor} onCursor={setCursor} pin={pin} onPick={setPin} className="at-stage"
+          labels={[<><span className={`tag-in ${TAGC[L(lensA).kind]}`}>{TAGL[L(lensA).kind]}</span>{L(lensA).name}</>, <><span className={`tag-in ${TAGC[L(lensB).kind]}`}>{TAGL[L(lensB).kind]}</span>{L(lensB).name}</>]} />}
+        {mode === "grid" && <Grid {...{ m, st, models, fileOf, under, layer, view, setView, cursor, setCursor, pin, setPin, verdict, model, setModel: (id: string) => set({ model: id }) }} />}
+        {mode === "ensemble" && <Ensemble {...{ m, st, cut, lead, models, under, view, setView, cursor, setCursor, pin, setPin, verdict, hasLead }} />}
+
+        {/* map furniture */}
+        <div className="at-hud tl">
+          <span className="t-label">{SITES[site].name} · {TRACKS[track]}</span>
+          <b className="at-q">{quarterLabel(quarter)}{hasLead ? <span className="mono"> · lead {lead}</span> : null}</b>
+          <span className="coord">{ll ? fmtLL(ll) : pinLL ? fmtLL(pinLL) : `${fmtLL(uvToLonLat(m, 0, 0), 2)} — ${fmtLL(uvToLonLat(m, 1, 1), 2)}`}</span>
+          {sb && <span className="at-sb mono"><i style={{ width: `${Math.round(sb.frac * 240)}px` }} />{sb.bar} km</span>}
         </div>
-        {(mode === "gallery" || mode === "compare") && <Seg value={kind} onChange={(v) => set({ kind: v })}
-          options={[["cf", "No-storm NDVI"], ["deficit", "Damage"], ["width", "Uncertainty"]]} />}
-        <label className="toggle" title="show the real satellite image under the model layers"><input type="checkbox" checked={rgb} onChange={(e) => setRgb(e.target.checked)} /> imagery</label>
-      </header>
+        <div className="at-hud tr"><ShareLink label="Copy link" /><button className="ctl sm" onClick={exportCard} disabled={!r}><Icon name="download" size={13} />Export</button></div>
+        {placebo && <div className="at-banner pl"><b>Placebo year.</b> No hurricane occurred; any deficit here is model error. That is the test.</div>}
+        {!placebo && site === "everglades" && <div className="at-banner"><b>Read with caution.</b> Irma fails the space placebo and the storm-track check. <Link to="/evidence#ida-irma">Why</Link></div>}
+        <div className="at-zoom"><ZoomButtons view={view} onView={setView} /></div>
+      </div>
 
-      {!m && <div className="studio-empty">{maps === null ? <>Map layers aren't in this deployment. Run <span className="mono">notebooks/60_web_build_colab.ipynb</span>.</> : <div className="skeleton" style={{ height: 400 }} />}</div>}
-
-      {m && <div className={`studio-body ${tl ? "no-lib" : ""}`}>
-        {!tl && <aside className="studio-lib">{lib}</aside>}
-
-        <section className="studio-main">
-          {placebo && <div className="placebo-banner"><b>Placebo:</b> no hurricane happened in {cut.match(/\d{4}/)?.[0]}. Any "damage" shown is model error — this is how we test the models.</div>}
-          {mode === "gallery" && <div className="gallery-sort stage-ui"><span className="dim">sort</span>
-            <Seg value={sortBy} onChange={setSortBy} options={[["fam", "Family"], ["def", "Damage"], ["skill", "Skill"]]} /></div>}
-          {mode === "gallery" && <div className="gallery" style={{ ["--n" as string]: tileIds.length }}>
-            {tileIds.map((id) => {
-              const ov = lay(id), v = valAt(id, cursor ?? pin), isObs = id === "obs" || id === "sd", mm = meta(id);
-              const sd = isObs ? null : sampleDef(id), pv = isObs ? undefined : passes(id);
-              return <div key={id} className={`tile ${id === focus ? "on" : ""}`} style={{ ["--c" as string]: isObs ? "#fb9db0" : mm.color }}>
-                <div className="tile-head" onClick={() => !isObs && set({ model: id })}>
-                  <span className="dot" style={{ background: isObs ? "var(--observed)" : mm.color }} />
-                  <span className="tile-name" title={isObs ? undefined : mm.name}>{id === "obs" ? "Observed" : id === "sd" ? "Model disagreement σ" : mm.short}</span>
-                  {!isObs && pv != null && <span className={`mini ${pv ? "pass" : "fail"}`}>{pv ? "✓" : "✗"}</span>}
-                  <span className="tile-val mono">{v != null ? fmt(v, 3, kind === "deficit" && !isObs) : sd != null && kind === "deficit" ? <span className="dim">{fmt(sd, 3, true)}</span> : ""}</span>
-                </div>
-                <Stage layers={[underlay, ov]} aspect={aspect} view={view} onView={setView} cursor={cursor} onCursor={setCursor} pin={pin}
-                  onPick={setPin} className="tile-stage">
-                  {!ov && <div className="tile-na">no layer for lead {lead}</div>}
-                </Stage>
-                {!isObs && <div className="tile-foot">
-                  <button className="link" onClick={() => set({ mode: "compare", model: id, a: "obs" })}>compare ⇄</button>
-                </div>}
-              </div>;
-            })}
-            {!tileIds.length && <div className="note">No models selected. Use the library on the left.</div>}
-          </div>}
-
-          {mode === "compare" && <CompareStage {...{ m, st, cut, lead, models, focus, kind, aspect, view, setView, cursor, setCursor, pin, setPin, split, setSplit, underlay, q, set, lay }} />}
-          {mode === "ensemble" && <EnsembleStage {...{ st, cut, lead, shown, models, aspect, view, setView, cursor, setCursor, pin, setPin, underlay, m, passes }} />}
-          {mode === "timelapse" && <TimeLapse {...{ m, st, cut, focus, aspect, view, setView, pin, setPin, rgb, models }} onFocus={(id: string) => set({ model: id })} />}
-          {!tl && <ZoomButtons view={view} onView={setView} />}
-        </section>
-
-        <aside className="studio-insp">
-          <Inspector {...{ r, site, track, event, cut, lead, stat, focus, models, shown, sdef, passes, verdict, px, pxLoading, pin, m, valAt }}
-            onFocus={(id: string) => set({ model: id })} onClear={() => setPin(null)} kind={kind} />
-        </aside>
-      </div>}
-
-      {m && !tl && <footer className="studio-time">
-        <button className="play" onClick={() => setPlaying((p) => !p)} aria-label={playing ? "pause" : "play"}><Icon name={playing ? "pause" : "play"} size={16} /></button>
-        <div className="leads">
-          {leads.map((l, i) => <button key={l} className={`leadbtn ${i === li ? "on" : ""} ${l >= 1 && l <= 3 ? "primary" : ""}`} onClick={() => { setPlaying(false); setLi(i); }}>
-            <b>{l === 0 ? "Landfall" : `+${l} quarter${l > 1 ? "s" : ""}`}</b><span>{quarterLabel(leadKey(cut, l))}</span></button>)}
+      {/* ------------------------------------------------------------------ left: catalogue */}
+      <aside className={`at-panel left ${panel === "layers" ? "open" : ""}`} aria-label="Layers and settings">
+        <div className="at-sec">
+          <p className="t-label">Site · event</p>
+          <div className="ctl-group">{(["mississippi", "everglades"] as const).map((s) => <button key={s} className="ctl sm" aria-pressed={site === s}
+            onClick={() => set({ site: s, track: null, cut: null, model: null, q: null, pin: null })}>{s === "mississippi" ? "Barataria · Ida" : "Everglades · Irma"}</button>)}</div>
+          <div className="at-row">
+            <select className="select" value={track} aria-label="Resolution" onChange={(e) => set({ track: e.target.value, q: null, pin: null })}>
+              {["A", "B"].filter((t) => maps[`${site}_${t}`]).map((t) => <option key={t} value={t}>{t === "A" ? "10 m · Sentinel-2 TOA" : "30 m · HLS"}</option>)}</select>
+            <select className="select" value={cut} aria-label="Scenario" onChange={(e) => set({ cut: e.target.value, q: null })}>{cuts.map((c) => <option key={c} value={c}>{cutoffLabel(c)}</option>)}</select>
+          </div>
         </div>
-        <Legend kind={mode === "ensemble" ? "deficit" : KIND_R[kind]} />
-      </footer>}
+        <div className="at-sec">
+          <p className="t-label">View</p>
+          <div className="ctl-group">{(["map", "lens", "grid", "ensemble"] as Mode[]).map((x) => <button key={x} className="ctl sm" aria-pressed={mode === x} onClick={() => set({ mode: x })}>
+            {x === "map" ? "Layer" : x === "lens" ? "Lens" : x === "grid" ? "All models" : "Ensemble"}</button>)}</div>
+        </div>
+        {mode === "lens" ? <div className="at-sec">
+          <p className="t-label">Lens · compare two layers</p>
+          {(["a", "b"] as const).map((side) => <label key={side} className="at-lens"><span className="mono">{side === "a" ? "Left" : "Right"}</span>
+            <select className="select" value={side === "a" ? lensA : lensB} onChange={(e) => set({ [side]: e.target.value })}>{LAYERS.map((l) => <option key={l.id} value={l.id}>{l.name} · {TAGL[l.kind]}</option>)}</select></label>)}
+          <p className="dim at-note">Both sides show the selected quarter and the same pixels. A model side is never an observation.</p>
+        </div> : <div className="at-sec">
+          <p className="t-label">Layer</p>
+          <ul className="at-layers" role="radiogroup" aria-label="Map layer">{LAYERS.filter((l) => mode === "map" || (mode === "grid" && ["cf", "deficit", "width"].includes(l.id))).map((l) => {
+            const f = fileOf(l.id);
+            return <li key={l.id}><button role="radio" aria-checked={layer === l.id} className={`at-layer ${layer === l.id ? "on" : ""} ${f.file ? "" : "na"}`} onClick={() => set({ layer: l.id })}>
+              <span className={`tag-in ${TAGC[l.kind]}`}>{TAGL[l.kind]}</span><b>{l.name}</b>
+              {layer === l.id && <span className="at-what">{l.what}<span className="mono"> {l.unit}</span>{!f.file && <em> Not available now: {f.why}.</em>}</span>}</button></li>; })}</ul>
+          {mode === "map" && layer !== "rgb" && <label className="at-toggle"><input type="checkbox" checked={imagery} onChange={(e) => setImagery(e.target.checked)} /> satellite image underneath</label>}
+        </div>}
+        <div className="at-sec">
+          <p className="t-label">Model · {models.length} mapped</p>
+          <select className="select wide" value={model} aria-label="Model" onChange={(e) => set({ model: e.target.value })}>
+            {FAM_ORDER.map((f) => { const ids = models.filter((id) => famOf(id) === f); return ids.length ? <optgroup key={f} label={FAM_LABEL[f]}>{ids.map((id) => <option key={id} value={id}>{meta(id).name}</option>)}</optgroup> : null; })}</select>
+          <p className="dim at-note">{meta(model).blurb}. <Link to={`/models/${model}`}>Model card →</Link></p>
+        </div>
+        <Kind k="precomputed">Precomputed maps</Kind>
+      </aside>
+
+      {/* ------------------------------------------------------------------ right: inspector */}
+      <aside className={`at-panel right ${panel === "inspect" ? "open" : ""}`} aria-label="Inspector">
+        <Inspector {...{ r, site, track, event, cut, lead, model, pin, pinLL, px, pxLoading, m, models, valAt, fileOf, verdict, sdef, layer, setPin }} onModel={(id: string) => set({ model: id })} />
+      </aside>
+
+      {/* ------------------------------------------------------------------ bottom: time */}
+      <div className="at-time">
+        <button className="ctl sm" onClick={() => setPlay((p) => !p)} aria-pressed={play} aria-label={play ? "Pause time-lapse" : "Play through every quarter"}>
+          <Icon name={play ? "pause" : "play"} size={13} /></button>
+        <QuarterRibbon keys={ribbon} value={quarter} onChange={(k) => { setPlay(false); set({ q: k }); }} event={leadKey(cut, 0).slice(0, 6)} forecast={fcKeys} placebo={placebo} />
+        {legendKind && <div className="at-legend"><i style={{ background: gradientCSS(legendKind) }} />
+          <span className="mono">{legendKind === "deficit" ? "−0.3 greener" : legendKind === "ndvi" ? "−0.2" : "0"}</span>
+          <span className="mono">{legendKind === "deficit" ? "+0.3 less green" : legendKind === "ndvi" ? "1.0 NDVI" : "0.6 NDVI wide"}</span></div>}
+      </div>
+      <div className="at-mob" role="group" aria-label="Panels">
+        <button className="ctl sm" aria-pressed={panel === "layers"} onClick={() => setPanel(panel === "layers" ? "none" : "layers")}>Layers</button>
+        <button className="ctl sm" aria-pressed={panel === "inspect"} onClick={() => setPanel(panel === "inspect" ? "none" : "inspect")}>Inspect</button>
+      </div>
     </div>
   );
 }
 
-// ------------------------------------------------------------------------------------------- library
-function Library({ models, focus, hidden, r, site, track, lead, sampleDef, passes, onFocus, onToggle, onPreset, mode, placebo }: {
-  models: string[]; focus: string; hidden: Set<string>; r: any; site: string; track: string; lead: number; mode: Mode; placebo: boolean;
-  sampleDef: (id: string) => number | null; passes: (id: string) => boolean | undefined;
-  onFocus: (id: string) => void; onToggle: (id: string) => void; onPreset: (p: string) => void;
-}) {
-  const multi = mode === "gallery" || mode === "ensemble";
-  return <>
-    <div className="lib-head">
-      <h3>{models.length} models</h3>
-      <span className="muted" style={{ fontSize: 12 }}>{multi ? "tick to show · click to focus" : "click to focus"}</span>
-    </div>
-    {multi && <div className="presets">
-      {[["all", "All"], ["pass", "Placebo-passing"], ["baseline", "Baselines"], ["deep", "Deep"], ["none", "None"]].map(([k, l]) =>
-        <button key={k} className="chip" onClick={() => onPreset(k)}>{l}</button>)}
-    </div>}
-    {FAM_ORDER.map((f) => {
-      const ids = models.filter((id) => famOf(id) === f);
-      if (!ids.length) return null;
-      return <div key={f}>
-        <div className="group-label">{FAM_LABEL[f]}</div>
-        {ids.map((id) => {
-          const mm = meta(id), sk = skillAny(r, id, site, track), d = sampleDef(id), p = passes(id);
-          return <div key={id} className={`lib-row ${id === focus ? "on" : ""} ${hidden.has(id) && multi ? "off" : ""}`}>
-            {multi && <input type="checkbox" checked={!hidden.has(id)} onChange={() => onToggle(id)} aria-label={`show ${mm.name}`} />}
-            <button className="lib-name" onClick={() => onFocus(id)} title={mm.blurb}>
-              <span className="dot" style={{ background: mm.color }} />{mm.short}</button>
-            <span className="lib-num mono" title={sk?.src === "phase5" ? "Phase 5 test R²" : "NDVI R² on placebo windows"}>{sk ? sk.v.toFixed(2) : "—"}</span>
-            <span className={`lib-num mono ${d != null && d > 0.02 ? (placebo ? "violet" : "warm") : ""}`} title={`sample mean deficit at lead ${lead}`}>{d == null ? "·" : fmt(d, 3, true)}</span>
-            {p == null ? <span className="mini none">·</span> : <span className={`mini ${p ? "pass" : "fail"}`} title="pre-registered placebo-in-time test">{p ? "✓" : "✗"}</span>}
-          </div>;
-        })}
-      </div>;
-    })}
-    <div className="lib-key dim">R² · deficit at this lead (3000-pixel sample) · placebo test</div>
-  </>;
+/* ---------------------------------------------------------------------------------------------- all models */
+function Grid({ m, st, models, fileOf, under, layer, view, setView, cursor, setCursor, pin, setPin, verdict, model, setModel }: any) {
+  const id: LayerId = ["cf", "deficit", "width"].includes(layer) ? layer : "deficit";
+  return <div className="at-grid">{models.map((mid: string) => { const f = fileOf(id, mid).file, v = verdict(mid);
+    return <figure key={mid} className={`at-cell ${mid === model ? "on" : ""}`}>
+      <button className="at-cell-h" onClick={() => setModel(mid)} aria-pressed={mid === model}><span>{meta(mid).short}</span>{v && <Verdict pass={v.pass} label={v.pass ? "pass" : "fail"} />}</button>
+      <Stage layers={[under, f ? { src: layerURL(st, f), key: mid } : null]} aspect={m.shape[1] / m.shape[0]} view={view} onView={setView} cursor={cursor} onCursor={setCursor} pin={pin} onPick={setPin} className="at-cell-s" />
+      {!f && <span className="at-cell-na">no layer</span>}</figure>; })}</div>;
 }
 
-// ------------------------------------------------------------------------------------------- compare
-function CompareStage({ m, st, cut, lead, models, focus, kind, aspect, view, setView, cursor, setCursor, pin, setPin, split, setSplit, underlay, q, set, lay }: any) {
-  const a = q.get("a") === "obs" || models.includes(q.get("a")) ? q.get("a") : "obs";
-  const b = models.includes(q.get("b")) ? q.get("b") : focus;
-  const opts = [["obs", "Observed (what happened)"], ...models.map((id: string) => [id, meta(id).name])];
-  const nameOf = (id: string) => (id === "obs" ? "Observed" : meta(id).short);
-  const L = lay(a, kind, 1), R = lay(b, kind, 1);
-  const [cine, setCine] = useState(false);
-  useEffect(() => {
-    if (!cine) return;
-    let raf = 0; const t0 = performance.now();
-    const f = (t: number) => { setSplit(0.5 + 0.42 * Math.sin((t - t0) / 1400)); raf = requestAnimationFrame(f); };
-    raf = requestAnimationFrame(f);
-    return () => cancelAnimationFrame(raf);
-  }, [cine]);
-  return <>
-    <Stage layers={[underlay, L]} right={[underlay, R]} split={split} onSplit={setSplit} aspect={aspect} view={view} onView={setView}
-      cursor={cursor} onCursor={setCursor} pin={pin} onPick={setPin} className="big-stage"
-      labels={[<><span className="dot" style={{ background: a === "obs" ? "var(--observed)" : meta(a).color }} />{nameOf(a)}</>,
-        <><span className="dot" style={{ background: meta(b).color }} />{nameOf(b)}</>]} />
-    <div className="compare-pick stage-ui">
-      <select value={a} onChange={(e) => set({ a: e.target.value })} aria-label="left side">{opts.map(([v, l]: string[]) => <option key={v} value={v}>{l}</option>)}</select>
-      <button className="icon-btn" onClick={() => set({ a: b, b: a === "obs" ? focus : a })} aria-label="swap" title="swap sides">⇄</button>
-      <select value={b} onChange={(e) => set({ b: e.target.value, model: e.target.value })} aria-label="right side">{opts.slice(1).map(([v, l]: string[]) => <option key={v} value={v}>{l}</option>)}</select>
-      <button className={`icon-btn ${cine ? "on" : ""}`} onClick={() => setCine((c) => !c)} title="auto-sweep the divider" aria-label="auto sweep">{cine ? "❚❚" : "↔"}</button>
-    </div>
-    {a === "obs" && kind !== "cf" && <div className="compare-note stage-ui">Left: observed NDVI (the observation has no deficit). Right: {KIND_LABEL[kind as K].toLowerCase()}.</div>}
-  </>;
-}
-
-// ------------------------------------------------------------------------------------------- ensemble
-function EnsembleStage({ st, cut, lead, shown, models, aspect, view, setView, cursor, setCursor, pin, setPin, underlay, m, passes }: any) {
+/* ---------------------------------------------------------------------------------------------- ensemble */
+function Ensemble({ m, st, cut, lead, models, under, view, setView, cursor, setCursor, pin, setPin, verdict, hasLead }: any) {
   const [stat, setStat] = useState<EnsStat>("mean");
-  const [res, setRes] = useState<Awaited<ReturnType<typeof ensemble>>>(null);
-  const [busy, setBusy] = useState(false);
-  const ids: string[] = useDebounced(shown.filter((id: string) => m.layers[cfPath(id, cut, "deficit", lead)]), 200);
-  useEffect(() => {
-    let live = true;
-    setBusy(true);
-    ensemble(ids.map((id) => layerURL(st, cfPath(id, cut, "deficit", lead))), stat).then((e) => { if (live) { setRes(e); setBusy(false); } });
-    return () => { live = false; };
-  }, [ids.join(","), stat, st, cut, lead]);
-  const npass = ids.filter((id) => passes(id) === true).length;
+  const [only, setOnly] = useState(false);
+  const [res, setRes] = useState<Ens | null>(null);
+  const ids: string[] = models.filter((id: string) => m.layers[cfPath(id, cut, "deficit", lead)] && (!only || verdict(id)?.pass));
+  useEffect(() => { if (!hasLead) return; let live = true; ensemble(ids.map((id) => layerURL(st, cfPath(id, cut, "deficit", lead))), stat).then((e) => live && setRes(e)); return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ids.join(), stat, st, cut, lead]);
   return <>
-    <Stage layers={[underlay, res && { src: res.url, key: "ens" }]} aspect={aspect} view={view} onView={setView} cursor={cursor} onCursor={setCursor}
-      pin={pin} onPick={setPin} className="big-stage" />
-    <div className="ens-card glass stage-ui">
-      <div className="eyebrow">Ensemble of {ids.length} model{ids.length === 1 ? "" : "s"} {busy && <span className="spin" />}</div>
-      <Seg value={stat} onChange={setStat} options={[["mean", "Mean damage"], ["agree", "Agreement"], ["sd", "Spread σ"]]} />
-      <p className="muted" style={{ fontSize: 12.5, margin: "10px 0 0" }}>
-        {stat === "mean" ? "Per-pixel mean of the selected models' deficits." : stat === "agree" ? "Share of selected models that see a deficit above 0.05 NDVI at each pixel." : "How much the selected models disagree at each pixel."}
-        {" "}Computed live in your browser from the published layers.</p>
-      {res && <div className="ens-nums">
-        <div><b className="mono">{fmt(res.meanAll, 3, true)}</b><span>area-mean deficit</span></div>
-        <div><b className="mono">{res.agreeAll == null ? "—" : Math.round(res.agreeAll * 100) + "%"}</b><span>mean agreement</span></div>
-        <div><b className="mono">{npass}/{ids.length}</b><span>placebo-passing</span></div>
-      </div>}
-      <div className="legend-bar" style={{ background: gradientCSS(stat === "mean" ? "deficit" : "width"), marginTop: 10 }} />
-      <div className="mono dim legend-ticks">{stat === "mean" ? <><span>−0.3 gain</span><span>0</span><span>+0.3 loss</span></> : stat === "agree" ? <><span>0 %</span><span>100 % agree</span></> : <><span>0</span><span>0.6</span></>}</div>
-      {ids.length < models.length && <div className="dim" style={{ fontSize: 11.5, marginTop: 6 }}>Change the set in the model library.</div>}
+    <Stage layers={[under, res && hasLead ? { src: res.url, key: "ens" } : null]} aspect={m.shape[1] / m.shape[0]} view={view} onView={setView} cursor={cursor} onCursor={setCursor} pin={pin} onPick={setPin} className="at-stage drv" />
+    <div className="at-ens">
+      <span className="tag-in drv-t">Derived · computed in your browser</span>
+      <div className="ctl-group">{(["mean", "agree", "sd"] as EnsStat[]).map((s) => <button key={s} className="ctl sm" aria-pressed={stat === s} onClick={() => setStat(s)}>{s === "mean" ? "Mean deficit" : s === "agree" ? "Agreement" : "Spread σ"}</button>)}</div>
+      <label className="at-toggle"><input type="checkbox" checked={only} onChange={(e) => setOnly(e.target.checked)} /> placebo-passing models only</label>
+      {res && <p className="mono">{ids.length} models · area mean {fmt(res.meanAll, 3, true)} · agreement {res.agreeAll == null ? "—" : Math.round(res.agreeAll * 100) + " %"}</p>}
+      {!hasLead && <p className="dim">Choose a forecast quarter on the timeline.</p>}
     </div>
   </>;
 }
 
-// ------------------------------------------------------------------------------------------- time-lapse
-function TimeLapse({ m, st, cut, focus, aspect, view, setView, pin, setPin, rgb, models, onFocus }: any) {
-  const keys: string[] = imageKeys(m);
-  const lead0 = leadKey(cut, 0), landfall = keys.findIndex((k) => k > lead0.slice(0, 6));
-  const [i, setI] = useState(Math.max(0, landfall - 4));
-  const [play, setPlay] = useState(false);
-  const [band, setBand] = useState<"rgb" | "ndvi">("rgb");
-  const [split, setSplit] = useState(0.5);
-  useEffect(() => { if (!play) return; const t = setInterval(() => setI((x) => (x + 1) % keys.length), 650); return () => clearInterval(t); }, [play, keys.length]);
-  const k = keys[Math.min(i, keys.length - 1)];
-  const leadAt = (m.cutoffs[cut]?.leads ?? []).find((l: number) => leadKey(cut, l) === k);
-  const cf = leadAt != null ? cfPath(focus, cut, "cf_ndvi", leadAt) : null;
-  const base: Layer = { src: layerURL(st, `${band === "rgb" ? "obs_rgb" : "obs_ndvi"}_${k}.png`), filter: band === "rgb" ? UNDER.rgb : undefined, key: "tl" };
-  const showCf = cf && m.layers[cf];
-  const after = landfall >= 0 && i >= landfall;
-  return <>
-    <Stage layers={[base]} right={showCf ? [{ src: layerURL(st, `obs_ndvi_${k}.png`), key: "nd" }, { src: layerURL(st, cf!), key: "cf" }] : undefined}
-      split={showCf ? split : undefined} onSplit={setSplit} aspect={aspect} view={view} onView={setView} pin={pin} onPick={setPin} className="big-stage"
-      labels={showCf ? [<>Observed · {quarterLabel(k)}</>, <><span className="dot" style={{ background: meta(focus).color }} />{meta(focus).short} · no-storm world</>] : undefined} />
-    <ZoomButtons view={view} onView={setView} />
-    <div className="tl-card glass stage-ui">
-      <div className="tl-date"><span className="mono">{quarterLabel(k)}</span>
-        {after ? <span className="badge fail">after {isPlacebo(cut) ? "placebo date" : "landfall"}</span> : <span className="badge none">before</span>}</div>
-      <Seg value={band} onChange={setBand} options={[["rgb", "True colour"], ["ndvi", "NDVI"]]} />
-      {showCf ? <p className="muted" style={{ fontSize: 12.5, margin: "10px 0 0" }}>Forecast quarter: drag the divider to see {meta(focus).short}'s storm-free version.
-        <select value={focus} onChange={(e) => onFocus(e.target.value)} style={{ marginTop: 8, width: "100%" }}>{models.map((id: string) => <option key={id} value={id}>{meta(id).name}</option>)}</select></p>
-        : <p className="muted" style={{ fontSize: 12.5, margin: "10px 0 0" }}>Every quarterly cloud-masked composite in the record. Counterfactuals appear on forecast quarters.</p>}
-    </div>
-    <footer className="studio-time tl">
-      <button className="play" onClick={() => setPlay((p) => !p)} aria-label={play ? "pause" : "play"}><Icon name={play ? "pause" : "play"} size={16} /></button>
-      <div className="tl-track">
-        <input type="range" min={0} max={keys.length - 1} value={i} onChange={(e) => { setPlay(false); setI(+e.target.value); }} aria-label="quarter" />
-        <div className="tl-ticks">{keys.map((kk, j) => <span key={kk} style={{ left: `${(j / (keys.length - 1)) * 100}%` }}
-          className={`${j === landfall ? "lf" : ""} ${(m.cutoffs[cut]?.leads ?? []).some((l: number) => leadKey(cut, l) === kk) ? "fc" : ""}`}>{kk.endsWith("Q1") ? kk.slice(0, 4) : ""}</span>)}</div>
-      </div>
-      <span className="mono" style={{ minWidth: 120, textAlign: "right" }}>{k}</span>
-    </footer>
-  </>;
-}
-
-// ------------------------------------------------------------------------------------------- inspector
-function Inspector({ r, site, track, event, cut, lead, stat, focus, models, shown, sdef, passes, verdict, px, pxLoading, pin, m, valAt, onFocus, onClear, kind }: any) {
-  const mm = meta(focus);
-  const a = attrOf(r, site, track, event, focus, stat);
-  const v = verdict(focus);
-  const sk = skillAny(r, focus, site, track);
-  const sd = sdef[focus];
+/* ---------------------------------------------------------------------------------------------- inspector */
+function Inspector({ r, site, track, event, cut, lead, model, pin, pinLL, px, pxLoading, m, models, valAt, fileOf, verdict, sdef, layer, setPin, onModel }: any) {
   const placebo = isPlacebo(cut);
-  // deficit-over-leads chart (sample means), all models
-  const leadsAll: number[] = m.cutoffs[cut]?.leads ?? [];
-  const defSeries = shown.filter((id: string) => sdef[id]).map((id: string) => ({ id, name: meta(id).short, color: meta(id).color,
-    values: leadsAll.map((l) => { const j = sdef[id].leads.indexOf(l); return j >= 0 ? sdef[id].mean[j] : null; }), dash: passes(id) === false, dots: true }));
+  const a0 = attrOf(r, site, track, event, model, "lead 0"), a13 = attrOf(r, site, track, event, model, "leads 1-3");
+  const v0 = verdictOf(r, site, track, model, "lead0"), v13 = verdictOf(r, site, track, model, "primary");
+  const sk = skillAny(r, model, site, track);
   const near = pin && px ? nearestSample(px, m.shape, pin) : null;
   const ps = near ? pixelSeries(px, near.i, cut) : null;
-  const pinVals = pin ? models.map((id: string) => ({ id, label: meta(id).short, v: valAt(id, pin), color: meta(id).color, faded: passes(id) === false }))
+  const kindForProbe: LayerId = ["cf", "deficit", "width"].includes(layer) ? layer : "deficit";
+  const rk: RKind = kindForProbe === "cf" ? "ndvi" : kindForProbe === "width" ? "width" : "deficit";
+  const rows = pin && lead != null ? models.map((id: string) => ({ id, label: meta(id).short, v: valAt(fileOf(kindForProbe, id).file, rk, pin), color: id === model ? "var(--ochre)" : "var(--slate-hi)", faded: verdict(id)?.pass === false }))
     .filter((x: any) => x.v != null).sort((x: any, y: any) => y.v - x.v) : [];
-  const obsVal = pin ? valAt("obs", pin) : null;
+  const obsV = pin && lead != null ? valAt(fileOf("obs").file, "ndvi", pin) : null;
+  const [copied, setCopied] = useState(false);
+  const copy = async () => { try { await navigator.clipboard.writeText(pinLL ? `${pinLL[1].toFixed(5)}, ${pinLL[0].toFixed(5)}` : ""); setCopied(true); setTimeout(() => setCopied(false), 1600); } catch { /* clipboard blocked */ } };
+  const d = sdef[model];
   return <>
-    <div className="insp-focus">
-      <div className="eyebrow">{placebo ? cutoffLabel(cut) : `${SITES[site].storm} · ${SITES[site].landfall}`} · {TRACKS[track]}</div>
-      <div className="insp-title"><span className="dot" style={{ background: mm.color, width: 12, height: 12 }} /><h3>{mm.name}</h3></div>
-      <div className="muted" style={{ fontSize: 12.5 }}>{mm.blurb}{famOf(focus) !== "baseline" && famOf(focus) !== "deep" ? ` · ${FAM_LABEL[famOf(focus) as keyof typeof FAM_LABEL].toLowerCase()}` : ""}</div>
-      <div className="insp-kpis">
-        <div><b className="mono" style={{ color: (a?.deficit ?? sd?.mean[sd.leads.indexOf(lead)] ?? 0) > 0.02 ? "var(--dmg1)" : "var(--cf)" }}>
-          {fmt(a?.deficit ?? (sd ? sd.mean[sd.leads.indexOf(lead)] : null), 3, true)}</b>
-          <span>{a ? (lead === 0 ? "deficit just after landfall" : "deficit, quarters 1–3") : `sample deficit at lead ${lead}`}</span></div>
-        <div><b className="mono">{sk ? sk.v.toFixed(3) : "—"}</b><span>{sk?.src === "phase5" ? "test R² (Phase 5)" : "skill · NDVI R²"}</span></div>
-        <div>{v ? <Verdict pass={v.pass} /> : <span className="badge none">not tested</span>}<span>placebo test</span></div>
-      </div>
-      {v && <div className="dim mono" style={{ fontSize: 11 }}>event {fmt(v.event_median, 3, true)} vs placebo p95 {fmt(v.placebo_p95, 3, true)}</div>}
-      <Link className="chip" to={`/models/${focus}`} style={{ marginTop: 10 }}>model card <Icon name="arrow" size={12} /></Link>
+    <div className="at-sec">
+      <p className="t-label">{placebo ? cutoffLabel(cut) : `${SITES[site].storm} · ${SITES[site].landfall}`}</p>
+      <h2 className="t-head">{meta(model).name}</h2>
+      <dl className="at-kv">
+        <div><dt>Deficit, landfall</dt><dd className="mono">{fmt(a0?.deficit, 3, true)}</dd><dd>{v0 ? <Verdict pass={v0.pass} label={v0.pass ? "placebo pass" : "placebo fail"} /> : <span className="dim">untested</span>}</dd></div>
+        <div><dt>Deficit, quarters 1–3</dt><dd className="mono">{fmt(a13?.deficit, 3, true)}</dd><dd>{v13 ? <Verdict pass={v13.pass} label={v13.pass ? "placebo pass" : "placebo fail"} /> : <span className="dim">untested</span>}</dd></div>
+        <div><dt><Term k="r2">Skill (NDVI R²)</Term></dt><dd className="mono">{sk ? sk.v.toFixed(3) : "—"}</dd><dd className="dim">{sk?.src === "phase5" ? "Phase 5 test" : "test · storm-free windows"}</dd></div>
+      </dl>
+      <p className="dim at-note">Quarters 1–3 is the pre-registered test; landfall is secondary. Published values, {TRACKS[track]}.</p>
     </div>
-
-    {pin ? <div className="insp-sec">
-      <div className="sec-head"><h4><Icon name="pin" size={14} /> This pixel · {lead === 0 ? "landfall" : `lead ${lead}`}</h4><button className="link" onClick={onClear}>clear</button></div>
-      {obsVal != null && <div className="muted" style={{ fontSize: 12.5, marginBottom: 6 }}>Observed NDVI <b className="mono" style={{ color: "var(--observed)" }}>{fmt(obsVal, 3)}</b></div>}
-      {pinVals.length ? <ValueBars rows={pinVals} span={kind === "deficit" ? 0.3 : undefined} /> : <div className="dim" style={{ fontSize: 12.5 }}>No model output here (not an evaluated wetland pixel). Try a coloured area.</div>}
-      {pxLoading && <div className="dim" style={{ fontSize: 12, marginTop: 10 }}><span className="spin" /> loading pixel histories…</div>}
-      {ps && near && <>
-        <div className="group-label" style={{ marginTop: 16 }}>Full history · nearest sampled pixel {near.dist > 3 ? `(${Math.round(near.dist * (m.shape[0] > 1000 ? 10 : 30))} m away)` : ""}</div>
-        <TimeChart x={ps.label} marker={ps.landfall} markerLabel={placebo ? "placebo date" : "landfall"} focus={focus} onFocus={onFocus} height={230} width={380}
-          series={[{ id: "obs", name: "Observed", color: "var(--observed)", values: ps.obs, width: 2.4, dots: true },
-            ...shown.filter((id: string) => ps.models[id]).map((id: string) => ({ id, name: meta(id).short, color: meta(id).color, values: ps.models[id].q50, dash: true,
-              band: id === focus ? [ps.models[id].q10, ps.models[id].q90] as [(number | null)[], (number | null)[]] : undefined }))]} />
-        <div className="dim" style={{ fontSize: 11.5 }}>Solid: observed NDVI. Dashed: each model's storm-free forecast (band = {mm.short} 80 % interval). Click a line to focus.</div>
+    <div className="at-sec">
+      <p className="t-label">This location</p>
+      {!pin ? <p className="dim at-note">Click the map to read every model at a pixel and see its full history.</p> : <>
+        <div className="at-ll"><span className="mono">{pinLL ? fmtLL(pinLL) : ""}</span><button className="ctl sm" onClick={copy}>{copied ? "Copied" : "Copy"}</button><button className="ctl sm ghost" onClick={() => setPin(null)}>Clear</button></div>
+        {lead == null ? <p className="dim at-note">Pick a forecast quarter to read model values here.</p> : <>
+          {obsV != null && <p className="at-note">Observed NDVI <b className="mono">{fmt(obsV, 3)}</b></p>}
+          {rows.length ? <ValueBars rows={rows} span={rk === "deficit" ? 0.3 : undefined} /> : <p className="dim at-note">No model output at this pixel: it is not an evaluated wetland pixel, or lies in a fold buffer.</p>}</>}
+        {pxLoading && <p className="dim at-note">Loading pixel histories…</p>}
+        {ps && near && <><p className="t-label" style={{ marginTop: 16 }}>History · nearest sampled pixel{near.dist > 3 ? ` (${Math.round(near.dist * (m.shape[0] > 1000 ? 10 : 30))} m away)` : ""}</p>
+          <TimeChart x={ps.label} marker={ps.landfall} markerLabel={placebo ? "fake landfall" : "landfall"} focus={model} onFocus={onModel} height={200} width={340}
+            series={[{ id: "obs", name: "Observed", color: "var(--observed)", values: ps.obs, width: 2.2, dots: true },
+              ...(ps.models[model] ? [{ id: model, name: meta(model).short, color: "var(--slate-hi)", values: ps.models[model].q50, dash: true, band: [ps.models[model].q10, ps.models[model].q90] as [(number | null)[], (number | null)[]] }] : [])]} />
+          <p className="dim at-note">Solid: observed NDVI. Dashed: {meta(model).short}'s storm-free forecast with its q10–q90 band.</p></>}
       </>}
-    </div> : <div className="insp-sec">
-      <div className="muted" style={{ fontSize: 12.5 }}><Icon name="pin" size={13} /> Click any map to read every model at that pixel and see its 10-year history.</div>
-    </div>}
-
-    {defSeries.length > 0 && <div className="insp-sec">
-      <h4>Damage over time · every model</h4>
-      <TimeChart x={leadsAll.map((l: number) => (l === 0 ? "landfall" : `+${l}q`))} focus={focus} onFocus={onFocus} height={190} width={380} series={defSeries} shade={leadsAll.length > 3 ? [leadsAll.indexOf(1), leadsAll.indexOf(Math.min(3, Math.max(...leadsAll)))] : undefined} />
-      <div className="dim" style={{ fontSize: 11.5 }}>Mean counterfactual − observed NDVI over 3000 sampled wetland pixels. Dashed = fails the placebo test. Shaded = the pre-registered window (quarters 1–3).
-        {placebo ? " On a placebo date every line should sit at 0." : ""}</div>
-    </div>}
+    </div>
+    {d && <div className="at-sec"><p className="t-label">Mean deficit by lead · 3,000-pixel sample</p>
+      <ol className="at-leads">{d.leads.map((l: number, j: number) => <li key={l} className={l === lead ? "on" : ""}><span className="mono">{l === 0 ? "L0" : `+${l}`}</span><i style={{ width: `${Math.min(100, Math.abs(d.mean[j] ?? 0) / 0.15 * 100)}%`, background: (d.mean[j] ?? 0) > 0 ? "var(--terracotta)" : "var(--slate-hi)" }} /><b className="mono">{fmt(d.mean[j], 3, true)}</b></li>)}</ol></div>}
   </>;
-}
-
-function Legend({ kind }: { kind: RKind }) {
-  return <div className="legend">
-    <div className="legend-bar" style={{ background: gradientCSS(kind) }} />
-    <div className="mono dim legend-ticks">{kind === "deficit" ? <><span>−0.3 gain</span><span>0</span><span>+0.3 loss</span></> : kind === "ndvi" ? <><span>NDVI −0.2</span><span>bare</span><span>1.0 green</span></> : <><span>0</span><span>0.3</span><span>0.6</span></>}</div>
-  </div>;
 }

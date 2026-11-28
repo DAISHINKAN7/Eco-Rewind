@@ -97,7 +97,7 @@ export default function ImageSeries({ onSeries, focus }: { onSeries: (s: Series 
   return <div className="is">
     <label className="btn" style={{ justifyContent: "center" }}>{busy ? "reading…" : rasters.length ? `${rasters.length} images loaded · replace` : "Upload images (one per quarter)"}
       <input type="file" multiple accept=".tif,.tiff,.png,.jpg,.jpeg" hidden onChange={(e) => { load(e.target.files); e.target.value = ""; }} /></label>
-    <a className="dim is-ex" href="#" onClick={(e) => { e.preventDefault(); setStartQ("2019Q1"); loadExample(load); }}>or load the example series (12 quarterly NDVI GeoTIFFs)</a>
+    <a className="dim is-ex" href="#" onClick={(e) => { e.preventDefault(); setStartQ("2019Q1"); loadExample(load); }}>or load the synthetic example (12 made-up quarterly NDVI GeoTIFFs, not real data)</a>
     {rasters.length > 0 && <>
       <label className="is-f">Band layout<select value={preset} onChange={(e) => setPreset(e.target.value)}>{Object.entries(PRESETS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}</select></label>
       {!p.map && rasters[0].kind === "image" && <div className="fe-ctrl"><label>Black = NDVI<input type="number" step="0.1" value={range[0]} onChange={(e) => setRange([+e.target.value, range[1]])} /></label>

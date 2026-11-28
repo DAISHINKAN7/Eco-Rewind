@@ -11,8 +11,12 @@ export type HeroData = {
   deficit: number | null; passes: string; model: string; nModels: number; nTests: number;
 };
 
-// HURDAT2 AL092021 (IDA): time (h from 29 Aug 00Z), lat, lon, wind kt, pressure mb
-const TRACK: [number, number, number, number, number][] = [[0, 28.5, -89.5, 130, 930], [12, 29.1, -90.2, 130, 930], [24, 29.9, -90.6, 90, 950]];
+// NOAA HURDAT2 AL092021 (IDA), verbatim fixes (web/public/tracks.json): hours after 29 Aug 12:00 UTC, lat, lon, wind kt, pressure mb.
+// 4.917 h = 16:55 UTC, the Port Fourchon landfall record. Positions between fixes are interpolated; wind and pressure are not.
+const TRACK: [number, number, number, number, number][] = [[0, 28.5, -89.6, 130, 929], [4.917, 29.1, -90.2, 130, 931], [6, 29.2, -90.4, 125, 932],
+  [12, 29.9, -90.6, 105, 944], [18, 30.6, -90.8, 65, 978], [24, 31.5, -90.9, 40, 992]];
+const stamp = (h: number) => { const t = 12 + h, d = 29 + Math.floor(t / 24), hh = Math.floor(t % 24), mm = Math.floor((t % 1) * 60);
+  return `${d} AUG 2021 · ${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")} UTC`; };
 const COSLAT = Math.cos((29.4 * Math.PI) / 180);
 const W = (lon: number, lat: number) => [lon * COSLAT, -lat];  // world coords (equirectangular, km-ish isotropic)
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
@@ -21,9 +25,10 @@ const seg = (p: number, a: number, b: number) => clamp01((p - a) / (b - a));
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 
 function trackAt(s: number) {                          // s in [0, 1] over 24 h
-  const h = s * 24, i = h < 12 ? 0 : 1, f = (h - TRACK[i][0]) / 12;
-  const [, la0, lo0, w0, p0] = TRACK[i], [, la1, lo1, w1, p1] = TRACK[i + 1];
-  return { h, lat: lerp(la0, la1, f), lon: lerp(lo0, lo1, f), kt: lerp(w0, w1, f), mb: lerp(p0, p1, f) };
+  const h = s * 24; let i = 0; while (i < TRACK.length - 2 && h > TRACK[i + 1][0]) i++;
+  const f = clamp01((h - TRACK[i][0]) / (TRACK[i + 1][0] - TRACK[i][0]));
+  const [, la0, lo0, w0, p0] = TRACK[i], [, la1, lo1] = TRACK[i + 1];
+  return { h, lat: lerp(la0, la1, f), lon: lerp(lo0, lo1, f), kt: w0, mb: p0 };   // wind/pressure: last recorded fix
 }
 
 // chapters (scroll progress)
@@ -191,7 +196,7 @@ export default function HeroRewind({ data }: { data: HeroData | null }) {
           const [x, y] = W(lo, la), px = X(x), py = Y(y);
           ctx.fillStyle = "#ff4f2e"; ctx.beginPath(); ctx.arc(px, py, 4, 0, 7); ctx.fill();
           ctx.fillStyle = "rgba(255,255,255,.7)"; ctx.font = "10px IBM Plex Mono, monospace";
-          ctx.fillText(`${h === 24 ? "30 AUG" : "29 AUG"} ${String(h % 24).padStart(2, "0")}Z · ${kt} kt`, px + 9, py + 4);
+          ctx.fillText(`${stamp(h).replace(" 2021 ·", "").replace(" UTC", "Z")} · ${kt} kt`, px + 9, py + 4);
         });
         const [lx, ly] = W(-90.2, 29.1);
         ctx.fillStyle = "rgba(255,255,255,.9)"; ctx.font = "500 11px IBM Plex Mono, monospace"; ctx.fillText("LANDFALL · PORT FOURCHON", X(lx) + 9, Y(ly) - 10);
@@ -228,9 +233,9 @@ export default function HeroRewind({ data }: { data: HeroData | null }) {
         if (hud.t.current) {
           if (rw >= 0.999) hud.t.current.textContent = "COUNTERFACTUAL · NO STORM";
           else if (rw > 0.02) {
-            const d = new Date(Date.UTC(2021, 7, 29, 0) + H * 3600e3);
+            const d = new Date(Date.UTC(2021, 7, 29, 12) + H * 3600e3);
             hud.t.current.textContent = `◀◀ ${d.toISOString().slice(0, 10)}`;
-          } else hud.t.current.textContent = `${e.h >= 24 ? "30" : "29"} AUG 2021 · ${String(Math.floor(e.h % 24)).padStart(2, "0")}:${String(Math.floor((e.h % 1) * 60)).padStart(2, "0")} UTC`;
+          } else hud.t.current.textContent = stamp(e.h);
         }
         if (hud.w.current) hud.w.current.textContent = rw >= 0.999 ? "—" : `${Math.round(e.kt)} kt · ${Math.round(e.kt * 1.151)} mph`;
         if (hud.p.current) hud.p.current.textContent = rw >= 0.999 ? "—" : `${Math.round(e.mb)} mb`;
@@ -259,25 +264,25 @@ export default function HeroRewind({ data }: { data: HeroData | null }) {
 
         <div className="rw-hud mono">
           <div className="rw-hud-row"><span className="rw-rec" />HURDAT2 · AL092021 · IDA</div>
-          <div className="rw-hud-big" ><span ref={hud.t}>29 AUG 2021 · 00:00 UTC</span></div>
+          <div className="rw-hud-big" ><span ref={hud.t}>29 AUG 2021 · 12:00 UTC</span></div>
           <div className="rw-hud-row">MAX WIND <span ref={hud.w}>130 kt · 150 mph</span></div>
           <div className="rw-hud-row">PRESSURE <span ref={hud.p}>930 mb</span> · EYE <span ref={hud.ll}>28.50°N 89.50°W</span></div>
         </div>
 
         <div className={`rw-copy ${phase === 0 ? "on" : ""}`}>
-          <div className="eyebrow">EcoRewind · counterfactual satellite forecasting</div>
+          <div className="eyebrow">Hurricane Ida · Barataria Bay, Louisiana · 29 Aug 2021</div>
           <h1>What would these wetlands look like if the hurricane had <em className="accent">never happened?</em></h1>
-          <p className="lead">Scroll to watch Hurricane Ida hit the Barataria marshes, then rewind the clock with a model that has never seen the storm.</p>
+          <p className="lead">Scroll to watch Ida cross the marsh along its NOAA best track, then rewind the clock with a model that never saw the storm.</p>
           <button className="rw-scroll" onClick={() => jump(0.3)}><span className="rw-mouse" />scroll to play</button>
         </div>
         <div className={`rw-caption ${phase === 1 ? "on" : ""}`}>
           <div className="rw-k mono">29 Aug 2021 · 11:55 local</div>
           <h2>Ida makes landfall at Port Fourchon as a Category 4.</h2>
-          <p>The eye tracks north-north-west, passing about 20 km east of the study area with 150 mph winds.</p>
+          <p>130-knot winds at landfall. The eye then tracks north, passing about 8 km east of the edge of the study area.</p>
         </div>
         <div className={`rw-caption ${phase === 2 ? "on" : ""}`}>
           <div className="rw-k mono">damage = forecast − observed</div>
-          <h2>Orange is vegetation lost to the storm: <span className="mono" style={{ color: "var(--dmg1)" }}>{d != null ? (d > 0 ? "+" : "") + d.toFixed(3) : "…"}</span> NDVI.</h2>
+          <h2>Orange: less green than expected after the storm, <span className="mono" style={{ color: "var(--dmg1)" }}>{d != null ? (d > 0 ? "+" : "") + d.toFixed(3) : "…"}</span> NDVI.</h2>
           <p>{data?.model ?? "SimVP"}'s map, real output on held-out blocks. {data?.passes ?? ""}</p>
         </div>
         <div className={`rw-caption center ${phase === 3 ? "on" : ""}`}>

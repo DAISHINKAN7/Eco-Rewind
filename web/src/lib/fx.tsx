@@ -1,5 +1,8 @@
 import { CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
 
+/** The visitor asked the OS for less motion: skip count-ups, auto-advancing carousels and timed slideshows. */
+export const reducedMotion = () => typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
 /** true once the element has scrolled into view */
 export function useInView<T extends Element>(margin = "-10% 0px") {
   const ref = useRef<T>(null);
@@ -28,6 +31,7 @@ export function CountUp({ to, decimals = 0, prefix = "", suffix = "", duration =
   const [x, setX] = useState(0);
   useEffect(() => {
     if (!v || to == null || !isFinite(to)) return;
+    if (reducedMotion()) { setX(to); return; }
     let raf = 0; const t0 = performance.now();
     const f = (t: number) => { const p = Math.min(1, (t - t0) / duration), e = 1 - Math.pow(1 - p, 4); setX(to * e); if (p < 1) raf = requestAnimationFrame(f); };
     raf = requestAnimationFrame(f);

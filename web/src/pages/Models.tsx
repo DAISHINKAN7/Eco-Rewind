@@ -1,8 +1,11 @@
 import { ReactNode, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { Empty, Icon, Seg, Verdict } from "../components/ui";
+import { Empty, Icon, Seg, Term, Verdict } from "../components/ui";
 import { Bars, Scatter, TimeChart, ValueBars, legendItem } from "../components/charts";
 import { colorOf, fmt, modelName, Registry, Results, TRACKS, useJSON, useMaps, useResults } from "../lib/data";
+import { modelCounts } from "../lib/claims";
+import { Coverflow } from "../components/Cinema2";
+import { cfPath } from "../lib/explore";
 import { attrOf, cutoffLabel, isPlacebo, leadKey, skillOf, verdictOf } from "../lib/derive";
 import { imageKeys, layerURL, sampleDeficits, skillAny, usePixels } from "../lib/explore";
 import { FAM_LABEL, FAM_ORDER, famOf, meta, MODEL_META } from "../lib/models";
@@ -15,11 +18,19 @@ export const ABOUT: Record<string, { idea: string; how: string; arch?: string[] 
   synth_control: { idea: "Difference-in-differences against unaffected neighbours.", how: "Each pixel's pre-storm offset from matched, least-exposed donor blocks of the same land cover, applied to the donors' observed post-cutoff values. Sees post-storm neighbour data, which is why it is hard to beat." },
   lgbm: { idea: "Gradient-boosted trees on lags.", how: "LightGBM quantile regression (q10/q50/q90) on 4 lags of every channel, season, horizon, static context and 3×3/7×7 neighbourhood means." },
   convlstm: { idea: "Convolutional LSTM over the 8-quarter input.", how: "2-layer ConvLSTM (hidden 32) → conv head emitting all horizons × channels × 3 quantiles. v1 continuity baseline.",
-    arch: ["8 quarters × 22 ch", "ConvLSTM ×2", "conv head", "D × 5 × 3 quantiles"] },
+    arch: ["8 quarters × 18 ch (+4 season planes)", "ConvLSTM ×2", "conv head", "D × 5 × 3 quantiles"] },
   simvp: { idea: "SimVP: simple, strong spatiotemporal predictor.", how: "Per-frame conv encoder (↓4), gated spatiotemporal translator (gSTA ×4) over stacked time, conv decoder with a skip, quantile heads per horizon.",
-    arch: ["8 quarters", "conv encoder ↓4", "gSTA translator ×4", "decoder ↑4 + skip", "q10 / q50 / q90"] },
+    arch: ["8 quarters × 18 ch (+4 season planes)", "conv encoder ↓4", "gSTA translator ×4", "decoder ↑4 + skip", "q10 / q50 / q90"] },
   ecotransformer: { idea: "EcoTransformer v2: SAR-gated factorised attention.", how: "Optical and radar patch embeddings fused by a learned SAR gate, static context added, factorised time/space attention ×4, learned horizon queries with quarter-of-year embedding, quantile heads.",
-    arch: ["optical + SAR patches", "SAR gate", "time ⟂ space attention ×4", "horizon queries", "quantile heads"] },
+    arch: ["8 quarters × 18 ch, 8×8 patches", "SAR gate", "time ⟂ space attention ×4", "horizon queries", "quantile heads"] },
+};
+
+const FAM_Q: Record<string, string> = {
+  baseline: "The question: how far do simple, transparent forecasts get? Every claim is measured against the strongest of these (amendment A1 made that bar stricter).",
+  deep: "The question: do spatiotemporal networks forecast the storm-free marsh better than the baselines? Pre-registered answer: report it plainly either way. They do not.",
+  ablation: "The question: which ingredient of EcoTransformer v2 matters (radar, masks, statics, history length, smoothness)? Judged on validation R² only; no ablation changes the published models.",
+  transfer: "The question: does a network trained on one wetland work on the other? Answer: no. Test R² falls below zero.",
+  experimental: "The question: does conditioning on inland donor pixels help? Declared after results were seen, so it is reported separately and never counted in a verdict.",
 };
 
 function Status({ m }: { m: Registry }) {
@@ -41,97 +52,103 @@ function SkillCell({ c }: { c: Cell }) {
 
 export default function Models() {
   const { data: r } = useResults();
-  const [sort, setSort] = useState<number>(0);
-  const [group, setGroup] = useState(true);
-  if (!r) return <div className="page wrap"><div className="skeleton" style={{ height: 500 }} /></div>;
-  const done = r.registry.filter((m) => m.status === "done").map((m) => m.id);
-  const ids = Array.from(new Set([...done, ...r.leaderboard.map((l) => l.model)])).filter((id) => MODEL_META[id]);
-  const rows = ids.map((id) => {
-    const cells = SITES3.map(([s, t]) => skillAny(r, id, s, t));
-    const tests = r.verdict.filter((v) => v.model === id);
-    const p5 = r.phase5.filter((x) => String(x.model).replace(/_s\d+$/, "") === id);
-    const mins = p5.length ? p5.reduce((a, b) => a + (+b.minutes || 0), 0) : null;
-    const val = p5.filter((x) => x.site === "everglades").map((x) => +x.val_r2);
-    return { id, cells, tests, mins, val: val.length ? val.reduce((a, b) => a + b, 0) / val.length : null };
-  });
-  const key = (x: typeof rows[0]) => (sort < 3 ? x.cells[sort]?.v : sort === 3 ? (x.tests.length ? x.tests.filter((t) => t.pass).length / x.tests.length : null) : x.val) ?? -9;
-  const sorted = [...rows].sort((a, b) => key(b) - key(a));
-  const fams = group ? FAM_ORDER : (["all"] as const);
-  // scatter: the pre-registered models (they have placebo verdicts)
-  const sc = rows.filter((x) => x.tests.length && x.cells[0] && x.cells[2]).map((x) => ({
-    id: x.id, label: meta(x.id).short, x: Math.max(0, (x.cells[0]!.v + x.cells[2]!.v) / 2), y: x.tests.filter((t) => t.pass).length / x.tests.length,
-    color: meta(x.id).color, r: famOf(x.id) === "baseline" ? 7 : 9, ring: famOf(x.id) === "experimental" }));
-  // ablations: validation R² vs parent (Everglades 30 m, the ablation site)
-  const valOf = (id: string) => rows.find((x) => x.id === id)?.val ?? null;
-  const abl = rows.filter((x) => meta(x.id).parent && x.val != null && valOf(meta(x.id).parent!) != null)
-    .map((x) => ({ id: x.id, d: x.val! - valOf(meta(x.id).parent!)! })).sort((a, b) => b.d - a.d);
-  const th = (i: number, label: string) => <th className={`sort n ${sort === i ? "on" : ""}`} onClick={() => setSort(i)}>{label}{sort === i ? " ↓" : ""}</th>;
+  const { data: maps } = useMaps();
+  const [sort, setSort] = useState<"LA10" | "LA30" | "FL30" | "rmse">("LA10");
+  if (!r) return <div className="page wrap" aria-busy="true"><div className="skeleton" style={{ height: 500 }} /></div>;
+  const mc = modelCounts(r);
+  const mapped = maps ? new Set(Object.values(maps).flatMap((x) => x.models)) : new Set<string>();
+  const done = r.registry.filter((m) => m.status === "done").map((m) => m.id).filter((id) => MODEL_META[id]);
+  const primary = done.filter((id) => ["baseline", "deep"].includes(famOf(id)));
+  const variants = done.filter((id) => !primary.includes(id));
+  const sk = (id: string, s: string, t: string) => r.leaderboard.find((l) => l.model === id && l.site === s && l.track === t);
+  const key = (id: string) => sort === "LA10" ? sk(id, "mississippi", "A")?.NDVI : sort === "LA30" ? sk(id, "mississippi", "B")?.NDVI : sort === "FL30" ? sk(id, "everglades", "B")?.NDVI : -(sk(id, "mississippi", "A")?.rmse ?? 9);
+  const ranked = [...primary].sort((a, b) => (key(b) ?? -9) - (key(a) ?? -9));
+  const p5 = (id: string, f: "val_r2" | "test_r2") => { const x = r.phase5.filter((y) => String(y.model).replace(/_s\d+$/, "") === id && y.site === "everglades" && y[f] != null).map((y) => +y[f]); return x.length ? x.reduce((a, b) => a + b, 0) / x.length : null; };
+  const p5any = (id: string, f: "val_r2" | "test_r2") => { const x = r.phase5.filter((y) => String(y.model).replace(/_s\d+$/, "") === id && y[f] != null).map((y) => +y[f]); return x.length ? x.reduce((a, b) => a + b, 0) / x.length : null; };
   return (
-    <div className="page wrap">
-      <div className="page-head">
-        <div><div className="eyebrow">Model zoo</div><h1 style={{ marginTop: 10 }}>{ids.length} trained models, one benchmark</h1>
-          <p>Every model forecasts the same pixels on held-out spatial blocks. Skill is NDVI R² on undisturbed placebo windows; the placebo
-            column shows each pre-registered test (does the model invent damage in a calm year?).</p></div>
-        <div style={{ display: "flex", gap: 8 }}>
-          <Seg value={group ? "g" : "r"} options={[["g", "By family"], ["r", "Ranked"]]} onChange={(v) => setGroup(v === "g")} />
-          <Link className="btn" to="/explore?mode=gallery&site=everglades&track=B">See their maps <Icon name="arrow" size={14} /></Link>
+    <div className="mo6">
+      <header className="env-night mo6-head">
+        <div className="frame wide">
+          <p className="t-label label-rule">Models · the catalogue</p>
+          <h1 className="t-display">{mc.total} trained models, <em>one benchmark.</em></h1>
+          <div className="mo6-count">
+            <div><b className="t-num">{mc.primary}</b><span>primary models<br />{mc.baseline} baselines · {mc.deep} networks</span></div>
+            <div><b className="t-num">{mc.total - mc.primary}</b><span>variants<br />{mc.ablation} ablations · {mc.transfer} transfers · {mc.experimental} post hoc</span></div>
+            <div><b className="t-num">{mapped.size}</b><span>with published maps<br />{maps ? Object.entries(maps).map(([k, v]) => `${v.models.length} ${k.startsWith("miss") ? "LA" : "FL"} ${k.endsWith("A") ? "10 m" : "30 m"}`).join(" · ") : ""}</span></div>
+            <div><b className="t-num">0</b><span>networks that beat<br />the best baseline</span></div>
+          </div>
+          <p className="t-lede">Every model forecasts the same pixels on held-out spatial blocks. Skill is NDVI <Term k="r2">R²</Term> on the test folds in storm-free
+            windows. Validation R² (calibration fold, pre-cutoff pairs) is shown only where it is the pre-registered criterion, and never mixed with test R².</p>
         </div>
-      </div>
+      </header>
 
-      <div className="card pad0 zoo">
-        <table className="t zoo-t">
-          <thead><tr><th>Model</th>{SITES3.map(([, , l], i) => <th key={l} className="sort n" onClick={() => setSort(i)}>{l}{sort === i ? " ↓" : ""}</th>)}
-            {th(3, "Placebo tests")}{th(4, "Val. R² (EG)")}<th className="n">GPU time</th></tr></thead>
-          <tbody>{fams.map((f) => {
-            const rs = sorted.filter((x) => f === "all" || famOf(x.id) === f);
-            if (!rs.length) return null;
-            return [group && <tr key={f} className="fam-row"><td colSpan={7}>{FAM_LABEL[f as keyof typeof FAM_LABEL]}<span className="dim"> · {rs.length}</span></td></tr>,
-              ...rs.map((x) => <tr key={x.id}>
-                <td><Link to={`/models/${x.id}`} className="zoo-name"><span className="dot" style={{ background: meta(x.id).color }} />
-                  <span><b>{meta(x.id).name}</b><span className="zoo-sub">{meta(x.id).blurb}</span></span></Link></td>
-                {x.cells.map((c, i) => <SkillCell key={i} c={c} />)}
-                <td className="n"><span className="tests">{x.tests.length ? x.tests.map((t, i) => <span key={i} className={`tdot ${t.pass ? "pass" : "fail"}`}
-                  title={`${t.site} ${t.track} · ${t.stat === "lead0" ? "landfall" : "quarters 1–3"} · ${t.pass ? "pass" : "fail"}`} />) : <span className="dim" title="variants are not part of the pre-registered placebo test">n/a</span>}</span></td>
-                <td className="n mono">{x.val == null ? <span className="dim">—</span> : x.val.toFixed(3)}</td>
-                <td className="n mono dim">{x.mins == null ? "CPU" : `${(x.mins / 60).toFixed(1)} h`}</td>
-              </tr>)];
-          })}</tbody>
-        </table>
-        <p className="dim zoo-foot">† Phase 5 test R² (variants are not on the pre-registered leaderboard). Synthetic control uses neighbours' post-storm observations;
-          every other model forecasts from pre-storm history only. GPU time summed over seeds and folds on a T4.</p>
-      </div>
-
-      <div className="grid g2" style={{ marginTop: 18, alignItems: "start" }}>
-        <div className="card">
-          <h3>Skill vs honesty</h3>
-          <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>Right = forecasts better. Up = passes more placebo tests. The deep models (large dots) sit among the baselines, not above them.</p>
-          <Scatter xLabel="NDVI R² · mean of Louisiana 10 m and Everglades 30 m" yLabel="placebo tests passed" xr={[0, 0.8]} yr={[0, 1.05]} pts={sc}
-            yfmt={(v) => (v > 1 ? "" : `${Math.round(v * 100)}%`)} />
+      {maps?.mississippi_A && <ModelWorlds r={r} m={maps.mississippi_A} ids={primary} />}
+      <section className="env-night mo6-spec">
+        <div className="frame wide">
+          <p className="t-label">The nine primary models · deficit just after Ida's landfall, Louisiana 10 m</p>
+          <div className="mo6-plates">{primary.sort((a, b) => FAM_ORDER.indexOf(famOf(a)) - FAM_ORDER.indexOf(famOf(b))).map((id) => {
+            const tests = r.verdict.filter((v) => v.model === id), a0 = attrOf(r, "mississippi", "A", "ida", id, "lead 0");
+            const has = maps?.mississippi_A?.layers[`${id}/ida/deficit_L0.png`];
+            return <Link key={id} to={`/models/${id}`} className={`mo6-plate ${famOf(id)}`}>
+              <div className="mo6-img mdl">{has ? <><img src={layerURL("mississippi_A", `${id}/ida/deficit_L0.png`)} alt={`${meta(id).name} deficit map`} loading="lazy" />
+                <img className="rev" src={layerURL("mississippi_A", `${id}/ida/cf_ndvi_L0.png`)} alt="" loading="lazy" /><span className="tag tl drv-t">Derived</span><span className="mo6-rw mono">◀◀ no-storm world</span></>
+                : <span className="mo6-na">no map published</span>}</div>
+              <div className="mo6-txt"><span className="t-label">{famOf(id) === "deep" ? "Network" : "Baseline"}</span><h3>{meta(id).name}</h3>
+                <p>{ABOUT[id]?.idea ?? meta(id).blurb}</p>
+                <dl className="mo6-r2">{([["LA 10 m", "mississippi", "A"], ["LA 30 m", "mississippi", "B"], ["FL 30 m", "everglades", "B"]] as const).map(([l, s, t]) => { const v = sk(id, s, t)?.NDVI;
+                  return <div key={l}><dt className="mono">{l}</dt><dd><i style={{ width: `${Math.max(0, Math.min(1, (v ?? 0) / 0.8)) * 100}%` }} className={v != null && v < 0 ? "neg" : ""} /><span className="mono">{v != null ? v.toFixed(3) : "—"}</span></dd></div>; })}</dl>
+                <div className="mo6-foot"><span className="mono">deficit {fmt(a0?.deficit, 3, true)}</span>
+                  <span className="mo6-tests" title="placebo-in-time verdicts">{tests.map((v, k) => <i key={k} className={v.pass ? "p" : "f"} />)}</span></div></div>
+            </Link>; })}</div>
+          <p className="dim mo6-note">Bars: test NDVI R² (held-out blocks, storm-free windows), scaled to 0.8. Squares: placebo-in-time verdicts (filled = pass) across sites, resolutions and windows.</p>
         </div>
-        <div className="card">
-          <h3>What each component is worth</h3>
-          <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>Validation R² of each variant minus its parent (Everglades 30 m). Right of zero helps; left hurts.</p>
-          <ValueBars rows={abl.map((a) => ({ id: a.id, label: meta(a.id).short, v: a.d, color: a.d >= 0 ? "var(--pass)" : "var(--fail)" }))} />
-          <p className="dim" style={{ fontSize: 12, marginTop: 10 }}>Pre-registered: no ablation could change the published models. Transfer = trained on the other site, never seeing this one.</p>
-        </div>
-      </div>
+      </section>
 
-      {FAM_ORDER.map((f) => {
-        const ms = r.registry.filter((m) => MODEL_META[m.id] && famOf(m.id) === f);
-        if (!ms.length) return null;
-        return <section key={f} style={{ marginTop: 44 }}>
-          <h2 style={{ fontSize: 28 }}>{FAM_LABEL[f]}</h2>
-          {f === "experimental" && <p className="note" style={{ maxWidth: 820 }}>Developed after seeing the Phase 3/4 results (amendment A5). Shown separately and never part of the headline verdict.</p>}
-          {f === "ablation" && <p className="muted" style={{ maxWidth: 820 }}>Judged on validation NDVI R² only, as pre-registered.</p>}
-          <div className="grid g3" style={{ marginTop: 14 }}>{ms.map((m) => <ModelCard key={m.id} m={m} r={r} />)}</div>
-        </section>;
-      })}
-      {r.registry.some((m) => m.status !== "done") && <section style={{ marginTop: 44 }}>
-        <h2 style={{ fontSize: 28 }}>Reserved slots</h2>
-        <div className="grid g3" style={{ marginTop: 14 }}>{r.registry.filter((m) => m.status !== "done").map((m) => <ModelCard key={m.id} m={m} r={r} />)}</div>
-      </section>}
+      <section className="env-paper mo6-mx">
+        <div className="frame wide">
+          <div className="mo6-mx-h"><div><p className="t-label label-rule">Comparison · test split only</p><h2 className="t-title">Simple beat <em>sophisticated.</em></h2></div>
+            <div className="ctl-group" role="group" aria-label="Sort by">{([["LA10", "R² LA 10 m"], ["LA30", "R² LA 30 m"], ["FL30", "R² FL 30 m"], ["rmse", "RMSE LA 10 m"]] as const).map(([k, l]) =>
+              <button key={k} className="ctl sm" aria-pressed={sort === k} onClick={() => setSort(k)}>{l}</button>)}</div></div>
+          <div className="tscroll"><table className="mo6-t">
+            <caption className="sr">Test-split metrics of the nine primary models</caption>
+            <thead><tr><th scope="col">Model</th><th scope="col">Family</th><th scope="col" className="n">R² LA 10 m</th><th scope="col" className="n">R² LA 30 m</th><th scope="col" className="n">R² FL 30 m</th>
+              <th scope="col" className="n">RMSE LA 10 m</th><th scope="col" className="n">90 % coverage LA 10 m</th><th scope="col" className="n">Params</th><th scope="col" className="n">Placebo (primary)</th></tr></thead>
+            <tbody>{ranked.map((id, k) => { const a = sk(id, "mississippi", "A"), pv = r.verdict.filter((v) => v.model === id && v.stat === "primary"), reg = r.registry.find((x) => x.id === id);
+              return <tr key={id} className={k === 0 ? "top" : ""}><th scope="row"><Link to={`/models/${id}`}>{meta(id).name}</Link>{reg?.uses_post_cutoff_info ? <span className="dim"> · sees post-storm donors</span> : null}</th>
+                <td>{famOf(id) === "deep" ? "network" : "baseline"}</td>
+                {(["A", "B"] as const).map((t) => <td key={t} className="n mono">{fmt(sk(id, "mississippi", t)?.NDVI, 3)}</td>)}
+                <td className="n mono">{fmt(sk(id, "everglades", "B")?.NDVI, 3)}</td><td className="n mono">{fmt(a?.rmse, 4)}</td><td className="n mono">{fmt(a?.coverage, 3)}</td>
+                <td className="n mono">{reg?.params ? `${(reg.params / 1e6).toFixed(2)} M` : "—"}</td><td className="n mono">{pv.filter((v) => v.pass).length}/{pv.length}</td></tr>; })}</tbody></table></div>
+          <p className="t-body mo6-mx-note">Synthetic control uses post-landfall observations of less-exposed donor pixels by design; every other model forecasts from pre-storm history only.
+            Its donors are chosen with an NDVI-drop proxy, an outcome-based quantity (see <Link to="/evidence#limits">limitations</Link>).</p>
+        </div>
+      </section>
+
+      <section className="env-night mo6-var">
+        <div className="frame wide">
+          <p className="t-label label-rule">The ten variants · each answers one question</p>
+          <div className="mo6-q">{(["ablation", "transfer", "experimental"] as const).map((f) => { const ids = variants.filter((id) => famOf(id) === f); if (!ids.length) return null;
+            return <div key={f} className="mo6-qg"><h3 className="t-head">{FAM_LABEL[f]}</h3><p className="t-body">{FAM_Q[f]}</p>
+              <ol>{ids.map((id) => { const par = meta(id).parent, dv = par ? (p5(id, "val_r2") ?? 0) - (p5(par, "val_r2") ?? 0) : null, tr2 = p5any(id, "test_r2");
+                return <li key={id}><Link to={`/models/${id}`}><b>{meta(id).short}</b><span>{VARIANT_NOTE[id] ?? meta(id).blurb}</span>
+                  <span className="mono mo6-dv">{dv != null && f !== "experimental" ? `Δ val ${fmt(dv, 3, true)}` : ""}</span><span className="mono dim">{tr2 != null ? `test ${fmt(tr2, 3)}` : ""}</span></Link></li>; })}</ol></div>; })}</div>
+          <p className="dim mo6-note">Δ val: validation NDVI R² minus the parent's (Everglades 30 m; the pre-registered ablation criterion). Test: Phase 5 test R², for information; transfer values are on the target site.
+            Regenerated tables: <span className="mono">reports/phase_5_gpu_results.md</span>.</p>
+        </div>
+      </section>
     </div>
   );
+}
+
+function ModelWorlds({ r, m, ids }: { r: Results; m: { layers: Record<string, boolean>; keys: string[] } & any; ids: string[] }) {
+  const pre = imageKeys(m).filter((k: string) => k < "2021Q3").slice(-1)[0];
+  const U = { src: layerURL("mississippi_A", `obs_rgb_${pre}.png`), filter: "url(#tc) saturate(.3) brightness(.38)" };
+  const order = ["persistence", "climatology", "harmonic", "harmonic_notrend", "lgbm", "synth_control", "convlstm", "simvp", "ecotransformer", "simvp__nbr"].filter((id) => m.layers[cfPath(id, "ida", "cf_ndvi", 0)]);
+  return <Coverflow id="worlds" kicker="Ten models · ten storm-free worlds" title={<>Same marsh, same moment. <em>Ten different counterfactuals.</em></>}
+    cards={order.map((id) => { const sk = r.leaderboard.find((l) => l.model === id && l.site === "mississippi" && l.track === "A");
+      return { shot: { src: layerURL("mississippi_A", cfPath(id, "ida", "cf_ndvi", 0)), under: U }, title: meta(id).name,
+        sub: `${FAM_LABEL[famOf(id) as keyof typeof FAM_LABEL]}${ids.includes(id) ? "" : " · variant"} · no-storm NDVI just after landfall`,
+        big: sk ? sk.NDVI.toFixed(3) : undefined, bigLabel: sk ? "test R²" : undefined, href: `#/models/${id}` }; })} />;
 }
 
 function ModelCard({ m, r }: { m: Registry; r: Results }) {

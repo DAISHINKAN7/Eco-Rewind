@@ -7,4 +7,6 @@ export default defineConfig({
   base: "./",
   build: { chunkSizeWarningLimit: 2000 },
   optimizeDeps: { exclude: ["onnxruntime-web"] },
+  // the Reports archive bundles the repository's own reports, configs and docs (read-only, lazy chunks)
+  server: { fs: { allow: [".."] } },
 });

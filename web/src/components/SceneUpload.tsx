@@ -86,7 +86,7 @@ export default function SceneUpload({ meta, onBuild }: { meta: LabMeta; onBuild:
     <a className="dim is-ex" href="#" onClick={async (e) => { e.preventDefault(); setStartQ("2019Q3");
       const names = Array.from({ length: 8 }, (_, i) => `s2_${String(i + 1).padStart(2, "0")}.tif`);
       const files = await Promise.all(names.map(async (n) => new File([await (await fetch(`${import.meta.env.BASE_URL}examples/s2_scenes/${n}`)).blob()], n)));
-      const dt = new DataTransfer(); files.forEach((f) => dt.items.add(f)); load(dt.files); }}>or load the example (8 Sentinel-2 L2A scenes)</a>
+      const dt = new DataTransfer(); files.forEach((f) => dt.items.add(f)); load(dt.files); }}>or load the synthetic example (8 made-up L2A-style scenes, not real data)</a>
     {rs.length > 0 && <>
       <label className="is-f">Band layout<select value={preset} onChange={(e) => setPreset(e.target.value)}>{Object.entries(PRESETS).filter(([, v]) => v.map).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}</select></label>
       <div className="fe-ctrl">

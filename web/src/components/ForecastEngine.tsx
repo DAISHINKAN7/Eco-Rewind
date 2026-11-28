@@ -167,7 +167,7 @@ export default function ForecastEngine() {
                 : <circle cx={X(i)} cy={Y(p.v)} r={4.2} fill="var(--bg)" stroke="var(--observed)" strokeWidth={1.6} />}
             </g>)}
           </svg>}
-          <div className="fe-legend"><span><i className="sq" /> observed (drag before the cutoff)</span><span><i className="ln" /> live forecast · focus model solid · 90 % in-sample residual band</span>
+          <div className="fe-legend"><span><i className="sq" /> observed (drag before the cutoff)</span><span><i className="ln" /> forecast refit in your browser · focus model solid · band: 90 % of the model's in-sample residuals (not the published split-conformal interval)</span>
             <span className="mono dim">{fits.length} models refit in {total.toFixed(2)} ms</span></div>
         </div>
 
@@ -201,9 +201,9 @@ export default function ForecastEngine() {
               <li>Persistence needs 1 valid value; climatology at least 1 per season (else the overall mean); both harmonic models need <b>≥ 7</b> valid values, else they fall back to climatology, exactly as the published pipeline does.</li>
               <li>Two or more years of history give stable seasonal fits; the study sites use 6–8 years.</li></ul></div>
             <div><h5>What you get</h5><ul>
-              <li>Each model's storm-free forecast for the chosen horizon, the deficit (forecast − observed) where you supplied observations, and a 90 % in-sample residual band.</li>
+              <li>Each model's storm-free forecast for the chosen horizon, the deficit (forecast − observed; positive = less green than forecast) where you supplied observations, and a 90 % in-sample residual band. That band is a quick heuristic, not the split-conformal interval used in the published evaluation.</li>
               <li>Everything runs locally; nothing is uploaded anywhere.</li>
-              <li>The deep networks need full image patches (22 channels × 64 × 64 pixels); see the neural engine's input spec below.</li></ul></div>
+              <li>The deep networks need full image patches (8 quarters × 18 channels × 64 × 64 pixels); see the neural engine's input spec below.</li></ul></div>
           </div>
         </details>
       </div>

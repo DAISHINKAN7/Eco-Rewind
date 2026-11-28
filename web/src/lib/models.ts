@@ -8,7 +8,7 @@ export const MODEL_META: Record<string, Meta> = {
   climatology: { name: "Seasonal climatology", short: "Climatology", color: "#c9a96e", fam: "baseline", blurb: "Per-pixel seasonal mean" },
   harmonic: { name: "Harmonic (trend)", short: "Harmonic", color: "#c98b5e", fam: "baseline", blurb: "Cosines + linear trend" },
   harmonic_notrend: { name: "Harmonic (no trend)", short: "Harmonic ∅t", color: "#d8bf8c", fam: "baseline", blurb: "Cosines, no trend (A1)" },
-  synth_control: { name: "Synthetic control", short: "Synth. control", color: "#7fb7a8", fam: "baseline", blurb: "Matched DiD vs inland donors" },
+  synth_control: { name: "Synthetic control", short: "Synth. control", color: "#7fb7a8", fam: "baseline", blurb: "Matched DiD vs least-exposed donors" },
   lgbm: { name: "LightGBM quantile", short: "LightGBM", color: "#7c9cc9", fam: "baseline", blurb: "Boosted trees on lags" },
   convlstm: { name: "ConvLSTM", short: "ConvLSTM", color: "#c47fa0", fam: "deep", blurb: "Recurrent conv network" },
   simvp: { name: "SimVP", short: "SimVP", color: "#9d8fd1", fam: "deep", blurb: "Conv encoder + gSTA translator" },

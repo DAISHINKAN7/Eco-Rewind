@@ -54,11 +54,11 @@ export const useMaps = () => useJSON<Maps>("maps.json");
 // ---------------------------------------------------------------- display metadata
 export const SITES: Record<string, { name: string; storm: string; landfall: string; center: [number, number];
   zoom: number; cat: string }> = {
-  mississippi: { name: "Barataria Bay, Louisiana", storm: "Ida", landfall: "29 Aug 2021", center: [-90.0, 29.4], zoom: 9.4, cat: "Category 4" },
-  everglades: { name: "Everglades, Florida", storm: "Irma", landfall: "10 Sep 2017", center: [-81.0, 25.35], zoom: 9.4, cat: "Category 4" },
+  mississippi: { name: "Barataria Bay, Louisiana", storm: "Ida", landfall: "29 Aug 2021", center: [-90.0, 29.4], zoom: 9.4, cat: "Category 4 at Port Fourchon" },
+  everglades: { name: "Everglades, Florida", storm: "Irma", landfall: "10 Sep 2017", center: [-81.0, 25.35], zoom: 9.4, cat: "Category 4 at the Florida Keys, Category 3 at Marco Island" },
 };
 export const EVENT_SITE: Record<string, string> = { ida: "mississippi", irma: "everglades" };
-export const TRACKS: Record<string, string> = { A: "10 m Sentinel-2", B: "30 m HLS (Landsat + S2)" };
+export const TRACKS: Record<string, string> = { A: "10 m Sentinel-2 (TOA)", B: "30 m HLS (Landsat + S2)" };
 
 const NAMES: Record<string, string> = {
   persistence: "Persistence", climatology: "Climatology", harmonic: "Harmonic (trend)",
@@ -73,8 +73,11 @@ export const COLORS: Record<string, string> = {
 };
 export const colorOf = (m: string) => MODEL_META[m]?.color ?? COLORS[m.replace(/__.*$/, "")] ?? "#8fa39a";
 
-export const fmt = (v: number | null | undefined, d = 3, sign = false) =>
-  v == null || Number.isNaN(v) ? "—" : (sign && v > 0 ? "+" : "") + v.toFixed(d);
+export const fmt = (v: number | null | undefined, d = 3, sign = false) => {
+  if (v == null || Number.isNaN(v)) return "—";
+  const r = Math.abs(v) < 0.5 * 10 ** -d ? 0 : v;                     // never print "-0.000"
+  return (sign && r > 0 ? "+" : "") + r.toFixed(d);
+};
 export const pct = (v: number | null | undefined, d = 0) => (v == null ? "—" : (v * 100).toFixed(d) + "%");
 export const quarterLabel = (k: string) => {
   const m = k.match(/^(\d{4})Q(\d)(_P?POST)?$/);
